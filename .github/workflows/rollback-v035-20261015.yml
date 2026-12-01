@@ -1,4 +1,4 @@
-name: Sync navigation and edit fix v0.3.8 r12
+name: Promote v0.3.8 r14 to main
 on:
   push:
     branches: [chore/rollback-v035-20261015]
@@ -11,21 +11,58 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Sync fixed candidate source
+      - name: Verify and merge selected r14 source
         run: |
           python3 - <<'PY'
-          import os,json,pathlib,base64,hashlib,subprocess
-          assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('RUNNER_OS')=='Linux'
-          def git(*a):return subprocess.check_output(['git',*a],text=True).strip()
-          head='ccb481d616ef568decd012fc2cc18bf2867aedf3';old='33d08408fad3944aee8fe445a611a0734c7ac36e';ref='refs/heads/fix/prompt-group-navigation'
-          raw=base64.b64decode(pathlib.Path('recovery/navigation-edit-v038-r12.bundle.b64').read_text(),validate=True)
-          assert hashlib.sha256(raw).hexdigest()=='158f3c1888b1639ab4a6411ef688f1b3295130cb3d75d7708e32cc30c9908e08'
-          p=pathlib.Path('/tmp/navigation-edit-v038-r12.bundle');p.write_bytes(raw)
-          git('bundle','verify',str(p));git('fetch','--no-tags',str(p),ref+':refs/remotes/bundle/v038-r12')
-          assert git('rev-parse','refs/remotes/bundle/v038-r12')==head and git('rev-parse',head+'^')==old
-          p=json.loads(git('show',head+':package.json'))
-          assert p['version']=='0.3.8' and p['tocRevision']=='2026-12-02-v038-r12'
-          assert git('ls-remote','origin',ref).split()[0] in (old,head)
-          git('push','--atomic','origin',head+':'+ref)
-          assert git('ls-remote','origin',ref).split()[0]==head
+          import base64, hashlib, json, os, pathlib, subprocess
+          assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_OS") == "Linux"
+          assert os.environ.get("GITHUB_REPOSITORY") == "justamowei/chatgpt-toc-firefox"
+          assert os.environ.get("GITHUB_REF") == "refs/heads/chore/rollback-v035-20261015"
+          
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          
+          old = "456d324e5472aed18c592aa5ec8b53558875695e"
+          prerequisite = "ccb481d616ef568decd012fc2cc18bf2867aedf3"
+          source = "df300d118e29ae97372eeb3960dc4e18c0b9790a"
+          runtime = "da11f11291e2c09e70ec3545e7514a367a7627b4"
+          ref = "refs/heads/main"
+          assert git("ls-remote", "origin", ref).split()[0] == old
+          git("cat-file", "-e", old + "^{commit}")
+          git("cat-file", "-e", prerequisite + "^{commit}")
+          raw = base64.b64decode(pathlib.Path("recovery/promote-main-v038-r14.bundle.b64").read_text(), validate=True)
+          assert hashlib.sha256(raw).hexdigest() == "8500a47fc4ac6d85485b7bc8fbeceac3ca0f54ac1dab88131f0a6fe67aa2a816"
+          bundle = pathlib.Path("/tmp/promote-main-v038-r14.bundle")
+          bundle.write_bytes(raw)
+          git("bundle", "verify", str(bundle))
+          git("fetch", "--no-tags", str(bundle), ref + ":refs/remotes/bundle/r14")
+          assert git("rev-parse", "refs/remotes/bundle/r14") == source
+          assert git("rev-parse", source + "^") == runtime
+          git("merge-base", "--is-ancestor", prerequisite, runtime)
+          base = git("merge-base", old, source)
+          assert base == "caad4735ef7b1f270f897bd019840110b0e872b5"
+          assert git("diff", "--name-only", base, old).splitlines() == ["README.md"]
+          package = json.loads(git("show", source + ":package.json"))
+          catalog = json.loads(git("show", source + ":docs/version-catalog.json"))
+          assert package["version"] == "0.3.8" and package["tocRevision"] == "2026-12-02-v038-r14"
+          assert catalog["mainBaseline"]["runtimeCommit"] == runtime
+          tree = git("rev-parse", source + "^{tree}")
+          result = git("-c", "user.name=github-actions[bot]", "-c",
+                       "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                       "commit-tree", tree, "-p", old, "-p", source, "-m", "Merge v0.3.8 r14 into main")
+          assert git("rev-parse", result + "^{tree}") == tree
+          git("merge-base", "--is-ancestor", old, result)
+          git("merge-base", "--is-ancestor", runtime, result)
+          transfer_ref = "refs/heads/r14-main-sync-result"
+          git("update-ref", transfer_ref, result)
+          transfer = pathlib.Path("/tmp/r14-main-sync-result.bundle")
+          git("bundle", "create", str(transfer), transfer_ref, "^" + source)
+          git("bundle", "verify", str(transfer))
+          transfer_bytes = transfer.read_bytes()
+          git("push", "--atomic", "origin", result + ":" + ref)
+          assert git("ls-remote", "origin", ref).split()[0] == result
+          print("R14_RESULT", result, tree, hashlib.sha256(transfer_bytes).hexdigest())
+          encoded = base64.b64encode(transfer_bytes).decode()
+          for i in range(0, len(encoded), 3000):
+              print("R14_TRANSFER", i // 3000, encoded[i:i + 3000])
           PY
