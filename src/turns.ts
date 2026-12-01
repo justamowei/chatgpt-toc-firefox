@@ -3,6 +3,12 @@ import { isSpeakerLabel } from './core';
 const shellSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn]';
 const selector = '[data-message-author-role], [data-conversation-role], [data-user-message-bubble], [data-chatgpt-agent-turn-start], [data-testid^="conversation-turn-"][data-turn], [data-turn-id][data-turn]';
 const speakerLabelSelector = 'h1,h2,h3,h4,h5,h6,[role="heading"],.sr-only,.visually-hidden,[data-testid="user-message-label"]';
+// Include the site's role-marked label even when it is a plain element.
+function speakerLabel(node: Element): boolean {
+  if (!isSpeakerLabel(node.textContent ?? '')) return false;
+  return node.matches(speakerLabelSelector) ||
+    !node.matches('[data-user-message-bubble][data-message-id], [data-message-author-role="user"][data-message-id]');
+}
 const bubbleSelector = '[data-user-message-bubble]';
 const excluded = 'aside, nav, form, [hidden], [inert], [aria-hidden="true"], [role="textbox"], [contenteditable="true"], #chatgpt-toc-root';
 const assistantContainer = '[data-message-author-role="assistant"], [data-conversation-role="assistant"], [data-turn="assistant"]';
@@ -17,8 +23,8 @@ function textOf(node: HTMLElement, user = false): string {
     // The site can render a leading screen-reader speaker label inside the turn.
     // Match its own element, never strip a prefix from the user's typed text.
     if (user && current !== node && current.nodeType === 1 &&
-      (current as Element).matches(speakerLabelSelector) && !parts.some(part => part.trim()) &&
-      isSpeakerLabel(current.textContent ?? '')) return;
+      !parts.some(part => part.trim()) && speakerLabel(current as Element) &&
+      (current as Element).matches(speakerLabelSelector + ',[data-conversation-role="user"]')) return;
     if (current.nodeType === 3) parts.push(current.nodeValue ?? '');
     else for (const child of current.childNodes) read(child);
   }
@@ -48,7 +54,7 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
     const explicitBubbleOwners = new Set<Element>();
     for (const candidate of candidates) {
       if (!candidate.matches(bubbleSelector) || candidate.closest(excluded) || candidate.closest(assistantContainer) ||
-        candidate.matches(speakerLabelSelector) && isSpeakerLabel(candidate.textContent ?? '')) continue;
+        speakerLabel(candidate)) continue;
       const scope = owner(candidate);
       if (scope) explicitBubbleOwners.add(scope);
     }
@@ -58,7 +64,6 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
       // a connected renderer copy hidden by a CSS ancestor.
       if (candidate.isConnected && (!candidate.getClientRects().length ||
         getComputedStyle(candidate).visibility === 'hidden')) continue;
-      if (candidate.matches(speakerLabelSelector) && isSpeakerLabel(candidate.textContent ?? '')) continue;
       const shell = candidate.closest<HTMLElement>(shellSelector), group = candidate.closest<HTMLElement>('[data-turn-key]');
       const explicit = candidate.getAttribute('data-message-author-role') ?? candidate.getAttribute('data-conversation-role') ?? candidate.getAttribute('data-turn');
       const bubble = candidate.hasAttribute('data-user-message-bubble');
@@ -70,7 +75,7 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
       const liveUserBubble = role === 'user' && bubble && !!candidate.closest('main');
       if (!role || ((bubble || sentinel || candidate.hasAttribute('data-conversation-role')) && !group && !shell &&
         !liveUserBubble && !(candidate.hasAttribute('data-message-id') && explicit === role))) continue;
-      if (role === 'user' && candidate.closest(assistantContainer)) continue;
+      if (role === 'user' && (candidate.closest(assistantContainer) || speakerLabel(candidate))) continue;
       // The role marker may be the sibling author label, not a second prompt.
       // When the turn has a real user bubble, extract only from that element.
       if (role === 'user' && !bubble && explicitBubbleOwners.has(owner(candidate)!)) continue;
@@ -89,8 +94,7 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
       if (seen.has(node)) continue;
       const text = textOf(node, role === 'user');
       const literalSpeakerLabel = role === 'user' && isSpeakerLabel(text);
-      if (literalSpeakerLabel && (node.matches(speakerLabelSelector) ||
-        !node.matches('[data-user-message-bubble], [data-message-author-role="user"][data-message-id]'))) continue;
+      if (literalSpeakerLabel && speakerLabel(node)) continue;
       if (role === 'assistant' && !text) continue;
       // A stable empty user placeholder is hydration, not evidence of an attachment.
       if (role === 'user' && !text && !node.querySelector('img, video, audio')) continue;

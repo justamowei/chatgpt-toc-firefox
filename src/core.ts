@@ -1,6 +1,6 @@
 export type Completeness = 'unknown' | 'partial' | 'verified-complete';
 export interface Entry { id: string; text: string; stable: boolean; slot?: string; literalSpeakerLabel?: true; }
-export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
+export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; submittedEdit?: { epoch: number; previous: string; replacement: string }; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
 export interface CompleteProof { source: 'conversation-structure'; branch: string; exhausted: boolean; orderedIds: string[]; }
 export interface Settings { auto: boolean; expanded: boolean; collectionMinutes: number; collectionWaitMinutes: number; }
 export const DEFAULT_SETTINGS: Settings = { auto: true, expanded: false, collectionMinutes: 10, collectionWaitMinutes: 1 };
@@ -32,7 +32,7 @@ export function normalizeSettings(value: unknown): Settings {
   return { ...DEFAULT_SETTINGS };
 }
 export function isSpeakerLabel(text: string): boolean {
-  return /^(?:你說|您說|You said)\s*:$/iu.test(text.normalize('NFKC').trim());
+  return /^(?:你說|您說|You said)\s*:$/iu.test(text.normalize('NFKC').replace(/[\u200B-\u200F\u2060\uFEFF]/g, '').trim());
 }
 export function normalize(value: string): string { return value.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim(); }
 export type BranchConfidence = 'verified' | 'unverified';
@@ -47,6 +47,7 @@ export interface StoredIndex {
   quarantine: StoredGeneration[]; limitReason: 'entries' | 'characters' | null;
   recovery?: { candidateIds: string[] };
   observedHeadId?: string;
+  retiredIds?: string[];
 }
 function exactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -54,10 +55,14 @@ function exactKeys(value: unknown, keys: string[]): value is Record<string, unkn
 }
 export function validStoredIndex(value: unknown): value is StoredIndex {
   if (!exactKeys(value, ['version', 'context', 'branch', 'entries', 'segments', 'quarantine', 'limitReason', ...(Object.hasOwn(value ?? {}, 'recovery') ? ['recovery'] : []),
-    ...(Object.hasOwn(value ?? {}, 'observedHeadId') ? ['observedHeadId'] : [])]) || value.version !== 1 ||
+    ...(Object.hasOwn(value ?? {}, 'observedHeadId') ? ['observedHeadId'] : []),
+    ...(Object.hasOwn(value ?? {}, 'retiredIds') ? ['retiredIds'] : [])]) || value.version !== 1 ||
     typeof value.context !== 'string' || !value.context || value.context.length > 2048 ||
     !(value.branch === null || typeof value.branch === 'string' && !!value.branch && value.branch.length <= 4096) ||
     ![null, 'entries', 'characters'].includes(value.limitReason as null) || !Array.isArray(value.quarantine) || value.quarantine.length > CACHE_LIMITS.entries) return false;
+  const retired = value.retiredIds;
+  if (Object.hasOwn(value, 'retiredIds') && (!Array.isArray(retired) || retired.length > CACHE_LIMITS.entries ||
+    new Set(retired).size !== retired.length || retired.some(id => typeof id !== 'string' || !id || id.length > 512))) return false;
   let count = 0, characters = 0;
   const group = (entries: unknown, segments: unknown): boolean => {
     if (!Array.isArray(entries) || !Array.isArray(segments) || entries.length > CACHE_LIMITS.entries || segments.length > entries.length) return false;
@@ -95,10 +100,11 @@ export function validStoredIndex(value: unknown): value is StoredIndex {
   return true;
 }
 
-// Old versions saved the label as plain prompt text, including offscreen rows.
-export function discardLegacySpeakerLabels(state: StoredIndex): StoredIndex {
+// Drop legacy author labels and superseded branch rows, including unmounted records.
+export function cleanStoredIndex(state: StoredIndex): StoredIndex {
+  const retired = new Set(state.retiredIds);
   const clean = <T extends { entries: Entry[]; segments: ObservedSegment[] }>(group: T): T => {
-    const entries = group.entries.filter(entry => entry.literalSpeakerLabel || !isSpeakerLabel(entry.text));
+    const entries = group.entries.filter(entry => !retired.has(entry.id) && (entry.literalSpeakerLabel || !isSpeakerLabel(entry.text)));
     if (entries.length === group.entries.length) return group;
     const ids = new Set(entries.map(entry => entry.id));
     const segments = group.segments.map(segment => ({
@@ -162,6 +168,7 @@ export class IndexStore {
   // Neither identity recovery nor ordering supplies a completeness proof.
   readonly recoveredIds = new Set<string>();
   private seekableIds = new Set<string>();
+  private retiredIds = new Set<string>();
   private graph: OrderGraph = new Map();
   private observedHeadId?: string;
   private count = 0;
@@ -174,6 +181,7 @@ export class IndexStore {
   get branchConfidence(): BranchConfidence { return this.branch === null ? 'unverified' : 'verified'; }
   get retainedCount(): number { return this.count; }
   get retainedCharacters(): number { return this.characters; }
+  isRetired(id: string): boolean { return this.retiredIds.has(id); }
   canSeek(id: string): boolean { return this.seekableIds.has(id); }
   knownStableTail(): string | undefined {
     if (!this.ordered) return undefined;
@@ -182,10 +190,12 @@ export class IndexStore {
   seekDirection(id: string, anchorIds: Iterable<string> = this.mounted): 'older' | 'newer' | null {
     const target = this.entries.findIndex(entry => entry.id === id);
     if (target < 0 || !this.canSeek(id)) return null;
+    const segment = this.segments.find(part => part.ordered && part.ids.includes(id));
+    if (!segment) return null;
+    const targetRank = segment.ids.indexOf(id);
     for (const anchorId of anchorIds) {
-      const anchor = this.entries.findIndex(entry => entry.id === anchorId);
-      const segment = this.graphSegments().find(segment => segment.ids.includes(id) && segment.ids.includes(anchorId));
-      if (anchor >= 0 && anchor !== target && segment?.ordered) return segment.ids.indexOf(id) < segment.ids.indexOf(anchorId) ? 'older' : 'newer';
+      const anchorRank = segment.ids.indexOf(anchorId);
+      if (anchorRank >= 0 && anchorRank !== targetRank) return targetRank < anchorRank ? 'older' : 'newer';
     }
     return null;
   }
@@ -203,17 +213,19 @@ export class IndexStore {
         reason: generation.reason, entries, segments: segments(generation.segments, entries), ordered: generation.ordered,
       }; }).filter(generation => generation.entries.length), limitReason: this.limitReason,
       ...(this.observedHeadId ? { observedHeadId: this.observedHeadId } : {}),
+      ...(this.retiredIds.size ? { retiredIds: [...this.retiredIds] } : {}),
       ...(this.recoveredIds.size ? { recovery: { candidateIds: entries.filter(entry => this.recoveredIds.has(entry.id)).map(entry => entry.id) } } : {}) };
   }
   restoreState(value: unknown, snapshot: Snapshot): boolean {
     if (!validStoredIndex(value) || value.context !== snapshot.context) return false;
-    const state = discardLegacySpeakerLabels(structuredClone(value)), current = new Map(snapshot.entries.filter(entry => entry.stable).map(entry => [entry.id, entry.text]));
+    const state = cleanStoredIndex(structuredClone(value)), current = new Map(snapshot.entries.filter(entry => entry.stable).map(entry => [entry.id, entry.text]));
     const ambiguous = new Set<string>();
     for (const entry of snapshot.entries) if (entry.stable && current.get(entry.id) !== entry.text) ambiguous.add(entry.id);
     const overlap = state.entries.filter(entry => current.has(entry.id));
     const trusted = !snapshot.invalidated && snapshot.branch !== null && snapshot.branch === state.branch && overlap.length > 0 &&
       overlap.every(entry => current.get(entry.id) === entry.text);
     this.reset(snapshot.context, snapshot.branch);
+    this.retiredIds = new Set(state.retiredIds);
     const branchChanged = snapshot.branch !== null && state.branch !== null && snapshot.branch !== state.branch;
     const blocked = snapshot.invalidated || branchChanged;
     const generations: StoredGeneration[] = [];
@@ -284,8 +296,48 @@ export class IndexStore {
   }
   reset(context = this.context, branch: string | null = this.branch): void {
     this.epoch++; this.entries = []; this.mounted.clear(); this.completeness = 'unknown'; this.context = context; this.branch = branch;
-    this.graph.clear(); this.observedHeadId = undefined; this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear();
+    this.graph.clear(); this.observedHeadId = undefined; this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear(); this.retiredIds.clear();
     this.count = 0; this.characters = 0; this.limitReason = null; this.cacheRevision++;
+  }
+  private applyEdit(edit: Snapshot['submittedEdit'], items: Map<string, Entry>): boolean {
+    if (!edit || edit.epoch !== this.epoch || !items.get(edit.replacement)?.stable ||
+      !this.seekableIds.has(edit.previous)) return false;
+    const removed = new Set<string>();
+    const pending = [edit.previous];
+    for (let i = 0; i < pending.length; i++) {
+      const id = pending[i];
+      if (removed.has(id)) continue;
+      removed.add(id);
+      for (const successor of this.graph.get(id) ?? []) pending.push(successor);
+    }
+    removed.delete(edit.replacement);
+    const predecessors = [...this.graph].filter(([id, edges]) => !removed.has(id) && edges.has(edit.previous));
+    const replacesHead = this.observedHeadId === edit.previous;
+    for (const id of removed) {
+      items.delete(id);
+      this.removeVertex(id);
+      this.recoveredIds.delete(id);
+      if (this.seekableIds.has(id)) this.retiredIds.add(id);
+    }
+    while (this.retiredIds.size > CACHE_LIMITS.entries) this.retiredIds.delete(this.retiredIds.values().next().value!);
+    this.entries = this.entries.filter(entry => !removed.has(entry.id));
+    this.quarantine = this.quarantine.flatMap(group => {
+      const entries = group.entries.filter(entry => !removed.has(entry.id));
+      return entries.length ? [{ ...group, entries, segments: group.segments.map(segment => ({
+        ...segment, ids: segment.ids.filter(id => !removed.has(id)),
+      })).filter(segment => segment.ids.length) }] : [];
+    });
+    const entries = [...this.entries, ...this.quarantine.flatMap(group => group.entries)];
+    this.count = entries.length;
+    this.characters = entries.reduce((total, entry) => total + entry.text.length, 0);
+    if (this.count < this.limits.entries && this.characters < this.limits.characters) this.limitReason = null;
+    // Keep the edited prompt in its original position even if its previous
+    // neighbor is outside the mounted window.
+    this.graph.set(edit.replacement, this.graph.get(edit.replacement) ?? new Set());
+    for (const [id] of predecessors) this.graph.get(id)?.add(edit.replacement);
+    if (replacesHead) this.observedHeadId = edit.replacement;
+    this.epoch++;
+    return true;
   }
   merge(snapshot: Snapshot, _direction: 'older' | 'newer' | 'observe' = 'observe'): boolean {
     let reset = this.context !== snapshot.context || this.branch !== snapshot.branch;
@@ -293,15 +345,16 @@ export class IndexStore {
     const unique = new Map<string, Entry>();
     const ambiguous = new Set<string>();
     for (const e of snapshot.entries) {
-      if (!e || typeof e.id !== 'string' || !e.id || typeof e.text !== 'string') continue;
+      if (!e || typeof e.id !== 'string' || !e.id || this.retiredIds.has(e.id) || typeof e.text !== 'string') continue;
       if (unique.has(e.id) && unique.get(e.id)!.text !== e.text) ambiguous.add(e.id);
       // Copy only plain prompt fields, never adapter-owned nodes or other properties.
       unique.set(e.id, { id: e.id, text: e.text, stable: e.stable === true, ...(typeof e.slot === 'string' && e.slot ? { slot: e.slot } : {}),
         ...(e.literalSpeakerLabel === true && isSpeakerLabel(e.text) ? { literalSpeakerLabel: true } : {}) });
     }
     for (const id of ambiguous) unique.delete(id);
+    const edited = !reset && !snapshot.invalidated && this.applyEdit(snapshot.submittedEdit, unique);
     const items = [...unique.values()];
-    let changed = this.mounted.size !== unique.size || items.some(e => !this.mounted.has(e.id));
+    let changed = edited || this.mounted.size !== unique.size || items.some(e => !this.mounted.has(e.id));
     this.mounted = new Set(items.map(e => e.id));
     const hadRecoveredCandidates = this.recoveredIds.size > 0;
     if (hadRecoveredCandidates) {
@@ -406,12 +459,13 @@ export class IndexStore {
       this.observedHeadId = head;
       changed = true;
     }
+    if (edited && snapshot.submittedEdit && !byId.has(snapshot.submittedEdit.replacement)) this.removeVertex(snapshot.submittedEdit.replacement);
     this.entries = [...byId.values()];
     if (changed) this.reorder();
     const previousCompleteness = this.completeness;
     this.completeness = this.entries.some(e => e.stable) || this.quarantine.length ? 'partial' : 'unknown';
     if (changed || previousCompleteness !== this.completeness) this.cacheRevision++;
-    return !!reset;
+    return reset || edited;
   }
   private markLimit(reason: 'entries' | 'characters'): boolean {
     if (this.limitReason !== null) return false;
@@ -484,14 +538,14 @@ export interface NavigationAdapter {
   readonly collectionFinished?: boolean;
   readonly collectionWaitExpired?: boolean;
   mounted(id: string): boolean;
-  locate(id: string, signal: AbortSignal): boolean | Promise<boolean>;
+  locate(id: string, signal: AbortSignal): boolean | Promise<boolean | 'unstable'> | 'unstable';
   load(direction: 'older' | 'newer', signal: AbortSignal, timeout: number, targetId?: string | null): Promise<boolean>;
   direction(id: string): 'older' | 'newer';
   reverseUnconfirmed?(id: string): boolean;
 }
 export interface Limits { totalMs: number; collectionTotalMs?: number; batches: number; collectionBatches?: number; batchMs: number; noProgress: number; }
 export const NAV_LIMITS: Limits = { totalMs: 60_000, collectionTotalMs: 600_000, batches: 60, collectionBatches: 4800, batchMs: 8_000, noProgress: 3 };
-export type NavStopReason = 'none' | 'located' | 'not-found' | 'stalled' | 'boundary' | 'wait-limit' | 'batch-limit' | 'time-limit' | 'batch-timeout' | 'cancelled' | 'unsupported';
+export type NavStopReason = 'none' | 'located' | 'not-found' | 'stalled' | 'unstable' | 'boundary' | 'wait-limit' | 'batch-limit' | 'time-limit' | 'batch-timeout' | 'cancelled' | 'unsupported';
 export class Navigator {
   state: NavState = 'idle';
   lastStopReason: NavStopReason = 'none';
@@ -528,6 +582,7 @@ export class Navigator {
           const located = await boundedLoad(() => Promise.resolve(this.adapter.locate(id, controller.signal)), controller,
             Math.max(1, totalMs - (performance.now() - started)));
           if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
+          if (located === 'unstable') return this.finish('not-found', generation, 'unstable');
           if (located) return this.finish('located', generation, 'located');
           // scrollIntoView can evict or replace a mounted node before exact-ID
           // verification finishes. A failed attempt is not proof of absence;
@@ -573,7 +628,7 @@ export class Navigator {
 }
 
 class DeadlineError extends Error {}
-async function boundedLoad(load: () => Promise<boolean>, controller: AbortController, timeout: number): Promise<boolean> {
+async function boundedLoad<T>(load: () => Promise<T>, controller: AbortController, timeout: number): Promise<T> {
   const signal = controller.signal;
   if (signal.aborted) throw new DeadlineError();
   let timer: ReturnType<typeof setTimeout> | undefined;

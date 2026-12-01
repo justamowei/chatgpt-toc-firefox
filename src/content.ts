@@ -97,6 +97,7 @@ function start(): Instance {
   const navigator = new Navigator(adapter, state => {
     if (!alive) return;
     host.dataset.navigation = state; status.textContent = labels[state]; stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
+    if (navigator.lastStopReason === 'unstable') status.textContent = '已找到這則訊息，但頁面捲動位置未穩定。';
     if (state === 'idle' && navigator.lastStopReason === 'wait-limit') status.textContent =
       `已等待 ${collectionSettings.collectionWaitMinutes} 分鐘，暫無較早提問。本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則，完整歷史尚未核對。`;
     if (state === 'timed-out') status.textContent = navigator.lastStopReason === 'batch-limit'
@@ -222,7 +223,7 @@ function start(): Instance {
     let reset = false;
     // Capture short-lived, first-seen removed prompts as plain data before the
     // UI debounce. Never carry removed content across a route/known branch.
-    if (snapshot.context === store.context && snapshot.branch === store.branch) for (const entries of adapter.readRemoved(records)) {
+    if (!snapshot.submittedEdit && snapshot.context === store.context && snapshot.branch === store.branch) for (const entries of adapter.readRemoved(records)) {
       reset = store.merge({ ...snapshot, entries, observedHeadId: undefined }) || reset;
     }
     reset = store.merge(snapshot, direction ?? adapter.currentDirection() ?? 'observe') || reset;
@@ -234,7 +235,7 @@ function start(): Instance {
     }
     adapter.remember();
     if (reset) { cancel(); locatedPrompt = null; adapter.clearHighlight(); adapter.clearReturnWitness(); returnPosition = null; returnEpoch = -1;
-      status.textContent = store.quarantine.length ? '已重建當前對話目錄；未核對的舊版本仍可搜尋。' : '已切換對話，開始收集本頁提問。'; }
+      status.textContent = snapshot.submittedEdit ? '已更新編輯後的對話目錄。' : store.quarantine.length ? '已重建當前對話目錄；未核對的舊版本仍可搜尋。' : '已切換對話，開始收集本頁提問。'; }
     if (restoredContext !== snapshot.context) {
       restoredContext = snapshot.context; const token = ++restoreToken, context = snapshot.context;
       pendingRestore = persistence.restore(context, () => adapter.read()).then(restored => {
@@ -381,6 +382,15 @@ function start(): Instance {
     if (currentFrame === undefined) currentFrame = requestAnimationFrame(() => { currentFrame = undefined; queue(); updateCurrent(); });
   }, { capture: true, passive: true, signal: events.signal });
   const composer = '#prompt-textarea';
+  const editScope = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
+  const editInput = 'textarea, [contenteditable="true"]';
+  const editButton = '[data-testid="edit-message-button"], [data-testid="edit-button"]';
+  let editSource: { id: string; context: string } | undefined;
+  const recordEdit = (editor: HTMLElement): void => {
+    if (editor.matches(composer)) return;
+    adapter.noteEditSubmission(editor, editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText,
+      editSource?.context === store.context ? editSource.id : undefined);
+  };
   const sendButton = '[data-testid="send-button"], #composer-submit-button[type="submit"]';
   const recordSubmission = (input: HTMLElement): void => {
     // The text only confirms the next mounted bubble. Drafts are not indexed,
@@ -389,9 +399,21 @@ function start(): Instance {
   };
   document.addEventListener('click', event => {
     if (!event.isTrusted || !(event.target instanceof Element)) return;
-    const button = event.target.closest<HTMLButtonElement>(sendButton);
+    const button = event.target.closest<HTMLButtonElement>('button');
     if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
       button.matches('[data-testid="stop-button"]')) return;
+    if (button.matches(editButton) || /^(?:Edit(?: message)?|編輯(?:訊息)?)$/iu.test(button.getAttribute('aria-label') ?? '')) {
+      const id = adapter.editSource(button);
+      editSource = id ? { id, context: store.context } : undefined;
+      return;
+    }
+    const scope = button.closest(editScope);
+    if (scope && (button.matches('[data-testid="send-button"], [data-testid="edit-submit-button"]') ||
+      /^(?:Send|Send message|Save & Submit|送出|傳送|儲存並送出)$/iu.test((button.getAttribute('aria-label') || button.textContent || '').trim()))) {
+      const editor = scope.querySelector<HTMLElement>(editInput);
+      if (editor) { recordEdit(editor); return; }
+    }
+    if (!button.matches(sendButton)) return;
     const editor = (button.form ?? button.closest('form'))?.querySelector<HTMLElement>(composer)
       ?? document.querySelector<HTMLElement>(composer);
     if (editor) recordSubmission(editor);
@@ -401,6 +423,13 @@ function start(): Instance {
       event.defaultPrevented || event.repeat || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
     const editor = event.target instanceof Element ? event.target.closest<HTMLElement>(composer) : null;
     if (editor) recordSubmission(editor);
+    else if (event.target instanceof HTMLElement && event.target.matches(editInput) && event.target.closest(editScope)) recordEdit(event.target);
+  }, { capture: true, signal: events.signal });
+  document.addEventListener('submit', event => {
+    if (event.isTrusted && event.target instanceof HTMLFormElement && event.target.closest(editScope)) {
+      const editor = event.target.querySelector<HTMLElement>(editInput);
+      if (editor) recordEdit(editor);
+    }
   }, { capture: true, signal: events.signal });
   for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'input']) document.addEventListener(type, event => {
     if (type === 'keydown' && !cancelsNavigation(event as KeyboardEvent)) return;
