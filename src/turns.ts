@@ -3,18 +3,17 @@ import { isSpeakerLabel } from './core';
 const shellSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn]';
 const selector = '[data-message-author-role], [data-conversation-role], [data-user-message-bubble], [data-chatgpt-agent-turn-start], [data-testid^="conversation-turn-"][data-turn], [data-turn-id][data-turn]';
 const speakerLabelSelector = 'h1,h2,h3,h4,h5,h6,[role="heading"],.sr-only,.visually-hidden,[data-testid="user-message-label"]';
-// Include the site's role-marked label even when it is a plain element.
+const mediaSelector = 'img, video, audio';
 function speakerLabel(node: Element): boolean {
-  if (!isSpeakerLabel(node.textContent ?? '')) return false;
-  return node.matches(speakerLabelSelector) ||
-    !node.matches('[data-user-message-bubble][data-message-id], [data-message-author-role="user"][data-message-id]');
+  return isSpeakerLabel(node.textContent ?? '') &&
+    (node.matches(speakerLabelSelector) || !node.querySelector(mediaSelector));
 }
 const bubbleSelector = '[data-user-message-bubble]';
 const excluded = 'aside, nav, form, [hidden], [inert], [aria-hidden="true"], [role="textbox"], [contenteditable="true"], #chatgpt-toc-root';
 const assistantContainer = '[data-message-author-role="assistant"], [data-conversation-role="assistant"], [data-turn="assistant"]';
 const userMarker = '[data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"], [data-turn="user"]';
 type Role = 'user' | 'assistant';
-export interface Turn { node: HTMLElement; role: Role; stableId: string | null; slot: string | null; text: string; literalSpeakerLabel?: true; }
+export interface Turn { node: HTMLElement; role: Role; stableId: string | null; slot: string | null; text: string; }
 function identity(node: Element | null, attribute: string): string | null { return node?.getAttribute(attribute)?.trim() || null; }
 function textOf(node: HTMLElement, user = false): string {
   const parts: string[] = [];
@@ -92,12 +91,11 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
         node = content;
       }
       if (seen.has(node)) continue;
-      const text = textOf(node, role === 'user');
-      const literalSpeakerLabel = role === 'user' && isSpeakerLabel(text);
-      if (literalSpeakerLabel && speakerLabel(node)) continue;
+      const body = textOf(node, role === 'user');
+      const text = role === 'user' && isSpeakerLabel(body) ? '' : body;
       if (role === 'assistant' && !text) continue;
       // A stable empty user placeholder is hydration, not evidence of an attachment.
-      if (role === 'user' && !text && !node.querySelector('img, video, audio')) continue;
+      if (role === 'user' && !text && !node.querySelector(mediaSelector)) continue;
       if (node === shell && !text && !node.querySelector('img, video, audio, [data-user-message-bubble]')) continue;
       seen.add(node);
       const message = node.closest('[data-message-id]'), messageId = identity(message, 'data-message-id');
@@ -105,8 +103,7 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
       const ownedMessage = message === node || messageRole === role || (role === 'user' && !!message?.hasAttribute('data-user-message-bubble'));
       const turnKey = identity(group, 'data-turn-key'), turnId = identity(shell, 'data-turn-id');
       const stableId = messageId && ownedMessage ? messageId : turnKey ? `turn-key:${role}:${turnKey}` : turnId ? `turn:${role}:${turnId}` : messageId ? `message:${role}:${messageId}` : null;
-      turns.push({ node, role, stableId, slot: identity(shell, 'data-testid'), text: text || '〔附件或非文字提問〕',
-        ...(literalSpeakerLabel ? { literalSpeakerLabel: true } : {}) });
+      turns.push({ node, role, stableId, slot: identity(shell, 'data-testid'), text: text || '〔附件或非文字提問〕' });
     }
   }
   return turns;

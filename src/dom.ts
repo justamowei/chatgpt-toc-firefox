@@ -89,7 +89,7 @@ export class DomAdapter implements NavigationAdapter {
     }
     const disputed = new Set<string>();
     let parsed = 0;
-    for (const { node, role, stableId: rawId, slot, text, literalSpeakerLabel } of turns) {
+    for (const { node, role, stableId: rawId, slot, text } of turns) {
       const conflict = role === 'user' && !!rawId && this.disputedUserIds.has(rawId);
       if (role === 'user') {
         parsed++;
@@ -107,8 +107,7 @@ export class DomAdapter implements NavigationAdapter {
       nodes.set(id, node);
       if (role === 'user') {
         if (stableId) this.editSources.set(this.shell(node), id);
-        entries.push({ id, text, stable: !!stableId, ...(slot ? { slot } : {}),
-          ...(literalSpeakerLabel ? { literalSpeakerLabel: true as const } : {}) });
+        entries.push({ id, text, stable: !!stableId, ...(slot ? { slot } : {}) });
       }
     }
     // Slots renumber during normal history loading. Version/order witnesses live
@@ -141,8 +140,7 @@ export class DomAdapter implements NavigationAdapter {
           this.routeStale.get(e.node) !== e.stableId && !this.disputedUserIds.has(e.stableId) &&
           !this.store.entries.some(known => known.id === e.stableId) &&
           !this.store.quarantine.some(group => group.entries.some(known => known.id === e.stableId)))
-          .map(e => ({ id: e.stableId!, text: e.text, stable: true, ...(e.slot ? { slot: e.slot } : {}),
-            ...(e.literalSpeakerLabel ? { literalSpeakerLabel: true as const } : {}) }));
+          .map(e => ({ id: e.stableId!, text: e.text, stable: true, ...(e.slot ? { slot: e.slot } : {}) }));
         if (entries.length) groups.push(entries);
       }
     }

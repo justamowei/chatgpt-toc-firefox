@@ -350,7 +350,7 @@
   },
   "workingCandidate": {
     "version": "0.3.8",
-    "revision": "2026-12-02-v038-r12",
+    "revision": "2026-12-02-v038-r13",
     "branch": "fix/prompt-group-navigation",
     "status": "test-candidate",
     "liveStatus": "PENDING",

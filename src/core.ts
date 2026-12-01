@@ -1,5 +1,5 @@
 export type Completeness = 'unknown' | 'partial' | 'verified-complete';
-export interface Entry { id: string; text: string; stable: boolean; slot?: string; literalSpeakerLabel?: true; }
+export interface Entry { id: string; text: string; stable: boolean; slot?: string; }
 export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; submittedEdit?: { epoch: number; previous: string; replacement: string }; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
 export interface CompleteProof { source: 'conversation-structure'; branch: string; exhausted: boolean; orderedIds: string[]; }
 export interface Settings { auto: boolean; expanded: boolean; collectionMinutes: number; collectionWaitMinutes: number; }
@@ -32,7 +32,7 @@ export function normalizeSettings(value: unknown): Settings {
   return { ...DEFAULT_SETTINGS };
 }
 export function isSpeakerLabel(text: string): boolean {
-  return /^(?:你說|您說|You said)\s*:$/iu.test(text.normalize('NFKC').replace(/[\u200B-\u200F\u2060\uFEFF]/g, '').trim());
+  return /^(?:[你您]\s*[說说]|You\s+said)\s*:$/iu.test(text.normalize('NFKC').replace(/\p{Cf}/gu, '').trim());
 }
 export function normalize(value: string): string { return value.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim(); }
 export type BranchConfidence = 'verified' | 'unverified';
@@ -104,7 +104,7 @@ export function validStoredIndex(value: unknown): value is StoredIndex {
 export function cleanStoredIndex(state: StoredIndex): StoredIndex {
   const retired = new Set(state.retiredIds);
   const clean = <T extends { entries: Entry[]; segments: ObservedSegment[] }>(group: T): T => {
-    const entries = group.entries.filter(entry => !retired.has(entry.id) && (entry.literalSpeakerLabel || !isSpeakerLabel(entry.text)));
+    const entries = group.entries.filter(entry => !retired.has(entry.id) && !isSpeakerLabel(entry.text));
     if (entries.length === group.entries.length) return group;
     const ids = new Set(entries.map(entry => entry.id));
     const segments = group.segments.map(segment => ({
@@ -200,8 +200,8 @@ export class IndexStore {
     return null;
   }
   exportState(): StoredIndex {
-    const copy = (entries: Entry[]) => entries.filter(entry => entry.stable).map(({ id, text, slot, literalSpeakerLabel }) => ({
-      id, text, stable: true, ...(slot ? { slot } : {}), ...(literalSpeakerLabel ? { literalSpeakerLabel } : {}),
+    const copy = (entries: Entry[]) => entries.filter(entry => entry.stable).map(({ id, text, slot }) => ({
+      id, text, stable: true, ...(slot ? { slot } : {}),
     }));
     const segments = (source: ObservedSegment[], entries: Entry[]) => {
       const ids = new Set(entries.map(entry => entry.id));
@@ -345,11 +345,11 @@ export class IndexStore {
     const unique = new Map<string, Entry>();
     const ambiguous = new Set<string>();
     for (const e of snapshot.entries) {
-      if (!e || typeof e.id !== 'string' || !e.id || this.retiredIds.has(e.id) || typeof e.text !== 'string') continue;
+      if (!e || typeof e.id !== 'string' || !e.id || this.retiredIds.has(e.id) ||
+        typeof e.text !== 'string' || isSpeakerLabel(e.text)) continue;
       if (unique.has(e.id) && unique.get(e.id)!.text !== e.text) ambiguous.add(e.id);
       // Copy only plain prompt fields, never adapter-owned nodes or other properties.
-      unique.set(e.id, { id: e.id, text: e.text, stable: e.stable === true, ...(typeof e.slot === 'string' && e.slot ? { slot: e.slot } : {}),
-        ...(e.literalSpeakerLabel === true && isSpeakerLabel(e.text) ? { literalSpeakerLabel: true } : {}) });
+      unique.set(e.id, { id: e.id, text: e.text, stable: e.stable === true, ...(typeof e.slot === 'string' && e.slot ? { slot: e.slot } : {}) });
     }
     for (const id of ambiguous) unique.delete(id);
     const edited = !reset && !snapshot.invalidated && this.applyEdit(snapshot.submittedEdit, unique);
@@ -430,7 +430,7 @@ export class IndexStore {
         const extra = item.text.length - existing.text.length;
         if (this.characters + extra > this.limits.characters) { changed = this.markLimit('characters') || changed; continue; }
         if (bodyChanged) this.recoveredIds.delete(item.id);
-        if (existing.text !== item.text || existing.stable !== item.stable || existing.slot !== item.slot || existing.literalSpeakerLabel !== item.literalSpeakerLabel) {
+        if (existing.text !== item.text || existing.stable !== item.stable || existing.slot !== item.slot) {
           byId.set(item.id, item); this.characters += extra; changed = true;
         }
         continue;

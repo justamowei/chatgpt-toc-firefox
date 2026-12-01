@@ -12,6 +12,17 @@ const snap = (entries, branch = 'branch-A', context = '/c/synthetic') => ({ entr
 const ids = store => store.entries.map(e => e.id);
 const limits = { totalMs: 100, batches: 3, batchMs: 25, noProgress: 3 };
 
+test('standalone author labels do not become live or observed entries', () => {
+  const s = new IndexStore();
+  const first = entry('first', '你說：這是正文');
+  const last = entry('last', '你說');
+  s.merge(snap([first, entry('label', '你\u2066 說：'), last]));
+  s.merge(snap([entry('removed-label', 'You said:'), last]));
+  assert.deepEqual(s.entries, [first, last]);
+  assert.deepEqual(s.segments, [{ ids: [first.id, last.id], ordered: true }]);
+  assert.deepEqual([...s.mounted], [last.id]);
+});
+
 test('CORE-01: identical text with different IDs survives; overlapping windows retain chronological order', () => {
   const s = new IndexStore();
   s.merge(snap([entry('c', 'same'), entry('d', 'same')]));
