@@ -12,6 +12,36 @@ const snap = (entries, branch = 'branch-A', context = '/c/synthetic') => ({ entr
 const ids = store => store.entries.map(e => e.id);
 const limits = { totalMs: 100, batches: 3, batchMs: 25, noProgress: 3 };
 
+test('navigation extends the batch budget only at a new closest ordered position', async () => {
+  for (const [route, expected, steps] of [
+    [[5, 4, 3, 2, 1, 0], 'located', 5],
+    [[5, 4, 6, 4, 7], 'timed-out', 4],
+  ]) {
+    let step = 0;
+    const navigator = new Navigator({
+      mounted: () => route[step] === 0,
+      locate: () => true,
+      direction: () => 'older',
+      distanceTo: () => route[step],
+      load: async () => { step++; return true; },
+    }, () => {}, { ...limits, totalMs: 500 });
+    assert.equal(await navigator.run('target'), expected);
+    assert.equal(step, steps);
+    assert.equal(navigator.lastStopReason, expected === 'located' ? 'located' : 'batch-limit');
+  }
+});
+
+test('standalone author labels do not become live or observed entries', () => {
+  const s = new IndexStore();
+  const first = entry('first', '你說：這是正文');
+  const last = entry('last', '你說');
+  s.merge(snap([first, entry('label', '你\u2066 說：'), last]));
+  s.merge(snap([entry('removed-label', 'You said:'), last]));
+  assert.deepEqual(s.entries, [first, last]);
+  assert.deepEqual(s.segments, [{ ids: [first.id, last.id], ordered: true }]);
+  assert.deepEqual([...s.mounted], [last.id]);
+});
+
 test('CORE-01: identical text with different IDs survives; overlapping windows retain chronological order', () => {
   const s = new IndexStore();
   s.merge(snap([entry('c', 'same'), entry('d', 'same')]));
@@ -344,6 +374,22 @@ test('collection deadline override bounds a run without changing target navigati
  let signal; const adapter={mounted:()=>false,locate:()=>false,direction:()=> 'older',load:(_d,s)=>{signal=s;return new Promise(()=>{});}};
  const nav=new Navigator(adapter,()=>{},{totalMs:18,collectionTotalMs:150,batches:10,batchMs:180,noProgress:3});
  for(const target of [null,'target']){const begin=performance.now();assert.equal(await nav.run(target,35),'timed-out');assert.equal(nav.lastStopReason,'time-limit');assert.equal(signal.aborted,true);assert.ok(performance.now()-begin<140);}
+});
+
+test('a 20-minute collection override survives the prior 10-minute cutoff', async ({ mock }) => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let signal;
+  const adapter = { mounted: () => false, locate: () => false, direction: () => 'older',
+    load: (_direction, activeSignal) => { signal = activeSignal; return new Promise(() => {}); } };
+  const nav = new Navigator(adapter, () => {}, { ...NAV_LIMITS, batchMs: 1_200_000 });
+  const collection = nav.run(null, 1_200_000);
+  await Promise.resolve();
+  mock.timers.tick(600_000);
+  assert.equal(signal.aborted, false);
+  assert.equal(nav.state, 'loading');
+  mock.timers.tick(600_000);
+  assert.equal(await collection, 'timed-out');
+  assert.equal(nav.lastStopReason, 'time-limit');
 });
 
 test('unconfirmed seeking can reverse once after stalls, with the same deadline and no infinite retry',async()=>{

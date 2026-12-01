@@ -348,12 +348,12 @@
       "selection": "Current user-approved r4. Previously removed implementation remains withdrawn."
     }
   },
-  "workingCandidate": {
-    "version": "0.3.7",
-    "revision": "2026-11-18-v037-r9",
-    "branch": "fix/prompt-group-navigation",
-    "status": "test-candidate",
-    "liveStatus": "PENDING",
+  "mainBaseline": {
+    "version": "0.3.8",
+    "revision": "2026-12-02-v038-r14",
+    "branch": "main",
+    "runtimeCommit": "da11f11291e2c09e70ec3545e7514a367a7627b4",
+    "approvedAt": "2026-12-02",
     "report": "prompt-group-navigation.md"
   }
 }

@@ -1,3 +1,4 @@
+import { PageObservation } from './observation';
 import { DEFAULT_SETTINGS, IndexStore, Navigator, normalize, validSettings, type NavState, type Position } from './core';
 import { DomAdapter } from './dom';
 import { supported, BUILD_REVISION } from './config';
@@ -57,7 +58,11 @@ function start(): Instance {
   const footer = make('footer');
   const earlier = button('收集整段對話', () => { void navigate(null); }); earlier.id = 'toc-earlier';
   const back = button('回到剛才位置', () => { void restore(); }); back.id = 'toc-back';
-  const stop = button('停止', cancel); stop.id = 'toc-stop';
+  const stop = button('停止', () => {
+    const wasWaiting = collecting && adapter.headQuietMs > 0 && navigator.state === 'loading';
+    cancel();
+    if (wasWaiting) status.textContent = `已結束等待，保留本頁已收錄的 ${store.entries.length} 則提問。完整歷史尚未核對。`;
+  }); stop.id = 'toc-stop';
   const settings = button('設定', () => { void browser.runtime.sendMessage({ kind: 'options:open' }).catch(() => { if (alive) status.textContent = '無法開啟設定，請從 Firefox 附加元件頁開啟。'; }); });
   const copyDirectory = button('複製目錄', () => { void copyThisDirectory(); }); copyDirectory.id = 'toc-copy';
   copyDirectory.title = '複製此對話目前收錄的提問全文';
@@ -70,6 +75,15 @@ function start(): Instance {
     if (text) void copyText(text, '已複製頁面診斷到剪貼簿。');
   }); copyDiagnosis.id = 'toc-copy-diagnosis'; copyDiagnosis.hidden = true;
   diagnosis.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;user-select:text;max-height:150px;overflow:auto;margin:0 14px 12px';
+  const observation = new PageObservation();
+  const observePage = button('開始觀察', () => {
+    if (observation.active) {
+      observation.stop(); observePage.textContent = '開始觀察';
+      diagnose.click();
+    } else {
+      observation.start(); observePage.textContent = '停止觀察並產生診斷';
+    }
+  }); observePage.id = 'toc-observe';
   const diagnose = button('頁面診斷', () => {
     // Counts only; no conversation text, IDs, URLs, or account information.
     const counts: Record<string, number> = {};
@@ -77,16 +91,18 @@ function start(): Instance {
     diagnosis.textContent = JSON.stringify({ version: browser.runtime.getManifest().version, revision: BUILD_REVISION, collected: store.entries.length,
       observed: store.retainedCount, mounted: store.mounted.size, quarantined: store.quarantine.reduce((n, g) => n + g.entries.length, 0),
       limitReason: store.limitReason, quarantineReasons: [...new Set(store.quarantine.map(group => group.reason))],
-      navigation: adapter.diagnostic(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
+      navigation: { ...adapter.diagnostic(), stopReason: navigator.lastStopReason }, observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
   }); diagnose.id = 'toc-diagnose';
-  footer.append(earlier, back, stop, copyDirectory, clearPage, settings, disable, diagnose);
+  footer.append(earlier, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
   const hint = make('div', 'hint', 'Shift＋O 開啟 · Esc 收合');
   panel.append(header, searchWrap, scope, list, status, footer, diagnosis, copyDiagnosis, hint); shell.append(panel, rail); shadow.append(shell); document.documentElement.append(host);
-  const adapter = new DomAdapter(store, refresh);
+  const adapter = new DomAdapter(store, refresh, (kind, id) => observation.note(kind, id));
   const labels: Record<NavState, string> = { idle: '請選取已收錄的提問。', loading: '正在尋找訊息…', located: '已定位並高亮正確訊息。', cancelled: '已停止導航。', 'timed-out': '已達載入上限；可稍後重試。', unsupported: '目前頁面無法完成導航，請更新導航器。', 'not-found': '尚未找到這則訊息，可繼續載入。' };
   const navigator = new Navigator(adapter, state => {
     if (!alive) return;
     host.dataset.navigation = state; status.textContent = labels[state]; stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
+    stop.textContent = '停止';
+    if (navigator.lastStopReason === 'unstable') status.textContent = '已找到這則訊息，但頁面捲動位置未穩定。';
     if (state === 'idle' && navigator.lastStopReason === 'wait-limit') status.textContent =
       `已等待 ${collectionSettings.collectionWaitMinutes} 分鐘，暫無較早提問。本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則，完整歷史尚未核對。`;
     if (state === 'timed-out') status.textContent = navigator.lastStopReason === 'batch-limit'
@@ -212,7 +228,7 @@ function start(): Instance {
     let reset = false;
     // Capture short-lived, first-seen removed prompts as plain data before the
     // UI debounce. Never carry removed content across a route/known branch.
-    if (snapshot.context === store.context && snapshot.branch === store.branch) for (const entries of adapter.readRemoved(records)) {
+    if (!snapshot.submittedEdit && snapshot.context === store.context && snapshot.branch === store.branch) for (const entries of adapter.readRemoved(records)) {
       reset = store.merge({ ...snapshot, entries, observedHeadId: undefined }) || reset;
     }
     reset = store.merge(snapshot, direction ?? adapter.currentDirection() ?? 'observe') || reset;
@@ -224,7 +240,7 @@ function start(): Instance {
     }
     adapter.remember();
     if (reset) { cancel(); locatedPrompt = null; adapter.clearHighlight(); adapter.clearReturnWitness(); returnPosition = null; returnEpoch = -1;
-      status.textContent = store.quarantine.length ? '已重建當前對話目錄；未核對的舊版本仍可搜尋。' : '已切換對話，開始收集本頁提問。'; }
+      status.textContent = snapshot.submittedEdit ? '已更新編輯後的對話目錄。' : store.quarantine.length ? '已重建當前對話目錄；未核對的舊版本仍可搜尋。' : '已切換對話，開始收集本頁提問。'; }
     if (restoredContext !== snapshot.context) {
       restoredContext = snapshot.context; const token = ++restoreToken, context = snapshot.context;
       pendingRestore = persistence.restore(context, () => adapter.read()).then(restored => {
@@ -238,12 +254,14 @@ function start(): Instance {
       cancel(); status.textContent = '已達本機保留上限，收集已停止；已收錄資料仍可搜尋。';
     }
     host.setAttribute('data-theme', document.documentElement.classList.contains('dark') ? 'dark' : document.documentElement.classList.contains('light') ? 'light' : 'system');
-    if (navigator.state === 'loading') status.textContent = collecting
-      ? adapter.headQuietMs > 0
-        ? `已到目前載入範圍頂端，等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）· 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則。`
-        : `正在向上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`
-      : adapter.lastLoadReport.phase === 'jump' ? '正在跳至已觀察的位置，等待目標重新掛載…'
-      : adapter.lastLoadReport.phase === 'refine' ? '正在修正跳轉位置，核對目標訊息…' : '正在尋找目標附近的訊息…';
+    if (navigator.state === 'loading') {
+      stop.textContent = collecting && adapter.headQuietMs > 0 ? '結束等待' : '停止';
+      status.textContent = collecting
+        ? adapter.headQuietMs > 0
+          ? `已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`
+          : `正在向上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`
+        : adapter.lastLoadReport.phase === 'jump' ? '正在前往目標附近，等待訊息掛載…' : '正在尋找目標附近的訊息…';
+    }
   }
   function refresh(direction?: 'older' | 'newer'): void {
     collect(direction);
@@ -259,6 +277,7 @@ function start(): Instance {
   }
   async function navigate(id: string | null): Promise<void> {
     if (!alive || clearing) return;
+    observation.note(id === null ? 'collect-request' : 'navigate-request', id ?? undefined);
     refresh();
     const request = ++navigationRequest, context = store.context;
     if (id === null && pendingRestore) {
@@ -322,6 +341,7 @@ function start(): Instance {
       if (!alive || store.context !== context || context !== location.origin + location.pathname) return;
       query = ''; input.value = '';
       store.reset(context, branch);
+      adapter.resetPage();
       refresh();
       status.textContent = '已清除本頁目錄，並重新收錄目前畫面上的提問。';
     } catch {
@@ -369,6 +389,15 @@ function start(): Instance {
     if (currentFrame === undefined) currentFrame = requestAnimationFrame(() => { currentFrame = undefined; queue(); updateCurrent(); });
   }, { capture: true, passive: true, signal: events.signal });
   const composer = '#prompt-textarea';
+  const editScope = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
+  const editInput = 'textarea, [contenteditable="true"]';
+  const editButton = '[data-testid="edit-message-button"], [data-testid="edit-button"]';
+  let editSource: { id: string; context: string } | undefined;
+  const recordEdit = (editor: HTMLElement): void => {
+    if (editor.matches(composer)) return;
+    adapter.noteEditSubmission(editor, editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText,
+      editSource?.context === store.context ? editSource.id : undefined);
+  };
   const sendButton = '[data-testid="send-button"], #composer-submit-button[type="submit"]';
   const recordSubmission = (input: HTMLElement): void => {
     // The text only confirms the next mounted bubble. Drafts are not indexed,
@@ -377,9 +406,21 @@ function start(): Instance {
   };
   document.addEventListener('click', event => {
     if (!event.isTrusted || !(event.target instanceof Element)) return;
-    const button = event.target.closest<HTMLButtonElement>(sendButton);
+    const button = event.target.closest<HTMLButtonElement>('button');
     if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' ||
       button.matches('[data-testid="stop-button"]')) return;
+    if (button.matches(editButton) || /^(?:Edit(?: message)?|編輯(?:訊息)?)$/iu.test(button.getAttribute('aria-label') ?? '')) {
+      const id = adapter.editSource(button);
+      editSource = id ? { id, context: store.context } : undefined;
+      return;
+    }
+    const scope = button.closest(editScope);
+    if (scope && (button.matches('[data-testid="send-button"], [data-testid="edit-submit-button"]') ||
+      /^(?:Send|Send message|Save & Submit|送出|傳送|儲存並送出)$/iu.test((button.getAttribute('aria-label') || button.textContent || '').trim()))) {
+      const editor = scope.querySelector<HTMLElement>(editInput);
+      if (editor) { recordEdit(editor); return; }
+    }
+    if (!button.matches(sendButton)) return;
     const editor = (button.form ?? button.closest('form'))?.querySelector<HTMLElement>(composer)
       ?? document.querySelector<HTMLElement>(composer);
     if (editor) recordSubmission(editor);
@@ -389,6 +430,13 @@ function start(): Instance {
       event.defaultPrevented || event.repeat || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
     const editor = event.target instanceof Element ? event.target.closest<HTMLElement>(composer) : null;
     if (editor) recordSubmission(editor);
+    else if (event.target instanceof HTMLElement && event.target.matches(editInput) && event.target.closest(editScope)) recordEdit(event.target);
+  }, { capture: true, signal: events.signal });
+  document.addEventListener('submit', event => {
+    if (event.isTrusted && event.target instanceof HTMLFormElement && event.target.closest(editScope)) {
+      const editor = event.target.querySelector<HTMLElement>(editInput);
+      if (editor) recordEdit(editor);
+    }
   }, { capture: true, signal: events.signal });
   for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'input']) document.addEventListener(type, event => {
     if (type === 'keydown' && !cancelsNavigation(event as KeyboardEvent)) return;
@@ -418,7 +466,7 @@ function start(): Instance {
   function dispose(): void {
     if (!alive) return;
     void persistence.flush().catch(() => {}); persistence.dispose(); restoreToken++;
-    alive = false; cancel(); events.abort(); observer.disconnect(); clearTimeout(refreshTimer); clearInterval(routeTimer);
+    alive = false; observation.stop(); cancel(); events.abort(); observer.disconnect(); clearTimeout(refreshTimer); clearInterval(routeTimer);
     if (listFrame !== undefined) cancelAnimationFrame(listFrame);
     if (currentFrame !== undefined) cancelAnimationFrame(currentFrame);
     browser.runtime.onMessage.removeListener(runtimeListener); port?.disconnect(); port = null; adapter.dispose(); store.reset(); host.remove();

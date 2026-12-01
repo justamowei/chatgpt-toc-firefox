@@ -1,18 +1,24 @@
 export type Completeness = 'unknown' | 'partial' | 'verified-complete';
 export interface Entry { id: string; text: string; stable: boolean; slot?: string; }
-export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
+export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; submittedEdit?: { epoch: number; previous: string; replacement: string }; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
 export interface CompleteProof { source: 'conversation-structure'; branch: string; exhausted: boolean; orderedIds: string[]; }
 export interface Settings { auto: boolean; expanded: boolean; collectionMinutes: number; collectionWaitMinutes: number; }
 export const DEFAULT_SETTINGS: Settings = { auto: true, expanded: false, collectionMinutes: 10, collectionWaitMinutes: 1 };
 
+const MAX_COLLECTION_MINUTES = 20;
+
 export function validCollectionMinutes(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 10;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_COLLECTION_MINUTES;
+}
+
+export function validCollectionWaitMinutes(value: unknown): boolean {
+  return validCollectionMinutes(value) && value <= 10;
 }
 
 export function validSettings(value: unknown): value is Settings {
   return exactKeys(value, ['auto', 'expanded', 'collectionMinutes', 'collectionWaitMinutes']) &&
     typeof value.auto === 'boolean' && typeof value.expanded === 'boolean' &&
-    validCollectionMinutes(value.collectionMinutes) && validCollectionMinutes(value.collectionWaitMinutes);
+    validCollectionMinutes(value.collectionMinutes) && validCollectionWaitMinutes(value.collectionWaitMinutes);
 }
 export function normalizeSettings(value: unknown): Settings {
   if (validSettings(value)) return { ...value };
@@ -24,6 +30,9 @@ export function normalizeSettings(value: unknown): Settings {
     return { ...DEFAULT_SETTINGS, auto: value.auto, expanded: value.expanded };
   }
   return { ...DEFAULT_SETTINGS };
+}
+export function isSpeakerLabel(text: string): boolean {
+  return /^(?:[你您]\s*[說说]|You\s+said)\s*:$/iu.test(text.normalize('NFKC').replace(/\p{Cf}/gu, '').trim());
 }
 export function normalize(value: string): string { return value.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim(); }
 export type BranchConfidence = 'verified' | 'unverified';
@@ -38,6 +47,7 @@ export interface StoredIndex {
   quarantine: StoredGeneration[]; limitReason: 'entries' | 'characters' | null;
   recovery?: { candidateIds: string[] };
   observedHeadId?: string;
+  retiredIds?: string[];
 }
 function exactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -45,18 +55,25 @@ function exactKeys(value: unknown, keys: string[]): value is Record<string, unkn
 }
 export function validStoredIndex(value: unknown): value is StoredIndex {
   if (!exactKeys(value, ['version', 'context', 'branch', 'entries', 'segments', 'quarantine', 'limitReason', ...(Object.hasOwn(value ?? {}, 'recovery') ? ['recovery'] : []),
-    ...(Object.hasOwn(value ?? {}, 'observedHeadId') ? ['observedHeadId'] : [])]) || value.version !== 1 ||
+    ...(Object.hasOwn(value ?? {}, 'observedHeadId') ? ['observedHeadId'] : []),
+    ...(Object.hasOwn(value ?? {}, 'retiredIds') ? ['retiredIds'] : [])]) || value.version !== 1 ||
     typeof value.context !== 'string' || !value.context || value.context.length > 2048 ||
     !(value.branch === null || typeof value.branch === 'string' && !!value.branch && value.branch.length <= 4096) ||
     ![null, 'entries', 'characters'].includes(value.limitReason as null) || !Array.isArray(value.quarantine) || value.quarantine.length > CACHE_LIMITS.entries) return false;
+  const retired = value.retiredIds;
+  if (Object.hasOwn(value, 'retiredIds') && (!Array.isArray(retired) || retired.length > CACHE_LIMITS.entries ||
+    new Set(retired).size !== retired.length || retired.some(id => typeof id !== 'string' || !id || id.length > 512))) return false;
   let count = 0, characters = 0;
   const group = (entries: unknown, segments: unknown): boolean => {
     if (!Array.isArray(entries) || !Array.isArray(segments) || entries.length > CACHE_LIMITS.entries || segments.length > entries.length) return false;
     const ids = new Set<string>();
     for (const entry of entries) {
-      if (!exactKeys(entry, Object.hasOwn(entry ?? {}, 'slot') ? ['id', 'text', 'stable', 'slot'] : ['id', 'text', 'stable']) ||
+      if (!exactKeys(entry, ['id', 'text', 'stable',
+        ...(Object.hasOwn(entry ?? {}, 'slot') ? ['slot'] : []),
+        ...(Object.hasOwn(entry ?? {}, 'literalSpeakerLabel') ? ['literalSpeakerLabel'] : [])]) ||
         typeof entry.id !== 'string' || !entry.id || entry.id.length > 512 || ids.has(entry.id) ||
         typeof entry.text !== 'string' || entry.stable !== true ||
+        (Object.hasOwn(entry, 'literalSpeakerLabel') && (entry.literalSpeakerLabel !== true || !isSpeakerLabel(entry.text))) ||
         (Object.hasOwn(entry, 'slot') && (typeof entry.slot !== 'string' || !entry.slot || entry.slot.length > 512))) return false;
       ids.add(entry.id); count++; characters += entry.text.length;
       if (count > CACHE_LIMITS.entries || characters > CACHE_LIMITS.characters) return false;
@@ -81,6 +98,32 @@ export function validStoredIndex(value: unknown): value is StoredIndex {
     generation.ordered && (generation.segments as ObservedSegment[]).length > 1 ||
     generation.ordered && (generation.segments as ObservedSegment[]).some(segment => !segment.ordered)) return false;
   return true;
+}
+
+// Drop legacy author labels and superseded branch rows, including unmounted records.
+export function cleanStoredIndex(state: StoredIndex): StoredIndex {
+  const retired = new Set(state.retiredIds);
+  const clean = <T extends { entries: Entry[]; segments: ObservedSegment[] }>(group: T): T => {
+    const entries = group.entries.filter(entry => !retired.has(entry.id) && !isSpeakerLabel(entry.text));
+    if (entries.length === group.entries.length) return group;
+    const ids = new Set(entries.map(entry => entry.id));
+    const segments = group.segments.map(segment => ({
+      ...segment, ids: segment.ids.filter(id => ids.has(id)),
+    })).filter(segment => segment.ids.length);
+    return { ...group, entries, segments };
+  };
+  const active = clean(state), quarantine = state.quarantine.map(clean).filter(group => group.entries.length);
+  if (active === state && quarantine.length === state.quarantine.length &&
+    quarantine.every((group, index) => group === state.quarantine[index])) return state;
+  const cleaned = { ...active, quarantine };
+  const ids = new Set(active.entries.map(entry => entry.id));
+  if (cleaned.observedHeadId && !ids.has(cleaned.observedHeadId)) delete cleaned.observedHeadId;
+  if (cleaned.recovery) {
+    const candidateIds = cleaned.recovery.candidateIds.filter(id => ids.has(id));
+    if (candidateIds.length) cleaned.recovery = { candidateIds };
+    else delete cleaned.recovery;
+  }
+  return cleaned;
 }
 
 type OrderGraph = Map<string, Set<string>>;
@@ -125,6 +168,7 @@ export class IndexStore {
   // Neither identity recovery nor ordering supplies a completeness proof.
   readonly recoveredIds = new Set<string>();
   private seekableIds = new Set<string>();
+  private retiredIds = new Set<string>();
   private graph: OrderGraph = new Map();
   private observedHeadId?: string;
   private count = 0;
@@ -137,23 +181,31 @@ export class IndexStore {
   get branchConfidence(): BranchConfidence { return this.branch === null ? 'unverified' : 'verified'; }
   get retainedCount(): number { return this.count; }
   get retainedCharacters(): number { return this.characters; }
+  isRetired(id: string): boolean { return this.retiredIds.has(id); }
   canSeek(id: string): boolean { return this.seekableIds.has(id); }
   knownStableTail(): string | undefined {
     if (!this.ordered) return undefined;
     for (let i = this.entries.length - 1; i >= 0; i--) if (this.entries[i].stable) return this.entries[i].id;
   }
-  seekDirection(id: string, anchorIds: Iterable<string> = this.mounted): 'older' | 'newer' | null {
-    const target = this.entries.findIndex(entry => entry.id === id);
-    if (target < 0 || !this.canSeek(id)) return null;
+  seekOffset(id: string, anchorIds: Iterable<string> = this.mounted): number | null {
+    if (!this.canSeek(id)) return null;
+    const segment = this.segments.find(part => part.ordered && part.ids.includes(id));
+    if (!segment) return null;
+    const targetRank = segment.ids.indexOf(id);
     for (const anchorId of anchorIds) {
-      const anchor = this.entries.findIndex(entry => entry.id === anchorId);
-      const segment = this.graphSegments().find(segment => segment.ids.includes(id) && segment.ids.includes(anchorId));
-      if (anchor >= 0 && anchor !== target && segment?.ordered) return segment.ids.indexOf(id) < segment.ids.indexOf(anchorId) ? 'older' : 'newer';
+      const anchorRank = segment.ids.indexOf(anchorId);
+      if (anchorRank >= 0 && anchorRank !== targetRank) return targetRank - anchorRank;
     }
     return null;
   }
+  seekDirection(id: string, anchorIds: Iterable<string> = this.mounted): 'older' | 'newer' | null {
+    const offset = this.seekOffset(id, anchorIds);
+    return offset === null ? null : offset < 0 ? 'older' : 'newer';
+  }
   exportState(): StoredIndex {
-    const copy = (entries: Entry[]) => entries.filter(entry => entry.stable).map(({ id, text, slot }) => ({ id, text, stable: true, ...(slot ? { slot } : {}) }));
+    const copy = (entries: Entry[]) => entries.filter(entry => entry.stable).map(({ id, text, slot }) => ({
+      id, text, stable: true, ...(slot ? { slot } : {}),
+    }));
     const segments = (source: ObservedSegment[], entries: Entry[]) => {
       const ids = new Set(entries.map(entry => entry.id));
       return source.map(segment => ({ ids: segment.ids.filter(id => ids.has(id)), ordered: segment.ordered })).filter(segment => segment.ids.length);
@@ -164,17 +216,19 @@ export class IndexStore {
         reason: generation.reason, entries, segments: segments(generation.segments, entries), ordered: generation.ordered,
       }; }).filter(generation => generation.entries.length), limitReason: this.limitReason,
       ...(this.observedHeadId ? { observedHeadId: this.observedHeadId } : {}),
+      ...(this.retiredIds.size ? { retiredIds: [...this.retiredIds] } : {}),
       ...(this.recoveredIds.size ? { recovery: { candidateIds: entries.filter(entry => this.recoveredIds.has(entry.id)).map(entry => entry.id) } } : {}) };
   }
   restoreState(value: unknown, snapshot: Snapshot): boolean {
     if (!validStoredIndex(value) || value.context !== snapshot.context) return false;
-    const state = structuredClone(value), current = new Map(snapshot.entries.filter(entry => entry.stable).map(entry => [entry.id, entry.text]));
+    const state = cleanStoredIndex(structuredClone(value)), current = new Map(snapshot.entries.filter(entry => entry.stable).map(entry => [entry.id, entry.text]));
     const ambiguous = new Set<string>();
     for (const entry of snapshot.entries) if (entry.stable && current.get(entry.id) !== entry.text) ambiguous.add(entry.id);
     const overlap = state.entries.filter(entry => current.has(entry.id));
     const trusted = !snapshot.invalidated && snapshot.branch !== null && snapshot.branch === state.branch && overlap.length > 0 &&
       overlap.every(entry => current.get(entry.id) === entry.text);
     this.reset(snapshot.context, snapshot.branch);
+    this.retiredIds = new Set(state.retiredIds);
     const branchChanged = snapshot.branch !== null && state.branch !== null && snapshot.branch !== state.branch;
     const blocked = snapshot.invalidated || branchChanged;
     const generations: StoredGeneration[] = [];
@@ -245,8 +299,48 @@ export class IndexStore {
   }
   reset(context = this.context, branch: string | null = this.branch): void {
     this.epoch++; this.entries = []; this.mounted.clear(); this.completeness = 'unknown'; this.context = context; this.branch = branch;
-    this.graph.clear(); this.observedHeadId = undefined; this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear();
+    this.graph.clear(); this.observedHeadId = undefined; this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear(); this.retiredIds.clear();
     this.count = 0; this.characters = 0; this.limitReason = null; this.cacheRevision++;
+  }
+  private applyEdit(edit: Snapshot['submittedEdit'], items: Map<string, Entry>): boolean {
+    if (!edit || edit.epoch !== this.epoch || !items.get(edit.replacement)?.stable ||
+      !this.seekableIds.has(edit.previous)) return false;
+    const removed = new Set<string>();
+    const pending = [edit.previous];
+    for (let i = 0; i < pending.length; i++) {
+      const id = pending[i];
+      if (removed.has(id)) continue;
+      removed.add(id);
+      for (const successor of this.graph.get(id) ?? []) pending.push(successor);
+    }
+    removed.delete(edit.replacement);
+    const predecessors = [...this.graph].filter(([id, edges]) => !removed.has(id) && edges.has(edit.previous));
+    const replacesHead = this.observedHeadId === edit.previous;
+    for (const id of removed) {
+      items.delete(id);
+      this.removeVertex(id);
+      this.recoveredIds.delete(id);
+      if (this.seekableIds.has(id)) this.retiredIds.add(id);
+    }
+    while (this.retiredIds.size > CACHE_LIMITS.entries) this.retiredIds.delete(this.retiredIds.values().next().value!);
+    this.entries = this.entries.filter(entry => !removed.has(entry.id));
+    this.quarantine = this.quarantine.flatMap(group => {
+      const entries = group.entries.filter(entry => !removed.has(entry.id));
+      return entries.length ? [{ ...group, entries, segments: group.segments.map(segment => ({
+        ...segment, ids: segment.ids.filter(id => !removed.has(id)),
+      })).filter(segment => segment.ids.length) }] : [];
+    });
+    const entries = [...this.entries, ...this.quarantine.flatMap(group => group.entries)];
+    this.count = entries.length;
+    this.characters = entries.reduce((total, entry) => total + entry.text.length, 0);
+    if (this.count < this.limits.entries && this.characters < this.limits.characters) this.limitReason = null;
+    // Keep the edited prompt in its original position even if its previous
+    // neighbor is outside the mounted window.
+    this.graph.set(edit.replacement, this.graph.get(edit.replacement) ?? new Set());
+    for (const [id] of predecessors) this.graph.get(id)?.add(edit.replacement);
+    if (replacesHead) this.observedHeadId = edit.replacement;
+    this.epoch++;
+    return true;
   }
   merge(snapshot: Snapshot, _direction: 'older' | 'newer' | 'observe' = 'observe'): boolean {
     let reset = this.context !== snapshot.context || this.branch !== snapshot.branch;
@@ -254,14 +348,16 @@ export class IndexStore {
     const unique = new Map<string, Entry>();
     const ambiguous = new Set<string>();
     for (const e of snapshot.entries) {
-      if (!e || typeof e.id !== 'string' || !e.id || typeof e.text !== 'string') continue;
+      if (!e || typeof e.id !== 'string' || !e.id || this.retiredIds.has(e.id) ||
+        typeof e.text !== 'string' || isSpeakerLabel(e.text)) continue;
       if (unique.has(e.id) && unique.get(e.id)!.text !== e.text) ambiguous.add(e.id);
       // Copy only plain prompt fields, never adapter-owned nodes or other properties.
       unique.set(e.id, { id: e.id, text: e.text, stable: e.stable === true, ...(typeof e.slot === 'string' && e.slot ? { slot: e.slot } : {}) });
     }
     for (const id of ambiguous) unique.delete(id);
+    const edited = !reset && !snapshot.invalidated && this.applyEdit(snapshot.submittedEdit, unique);
     const items = [...unique.values()];
-    let changed = this.mounted.size !== unique.size || items.some(e => !this.mounted.has(e.id));
+    let changed = edited || this.mounted.size !== unique.size || items.some(e => !this.mounted.has(e.id));
     this.mounted = new Set(items.map(e => e.id));
     const hadRecoveredCandidates = this.recoveredIds.size > 0;
     if (hadRecoveredCandidates) {
@@ -366,12 +462,13 @@ export class IndexStore {
       this.observedHeadId = head;
       changed = true;
     }
+    if (edited && snapshot.submittedEdit && !byId.has(snapshot.submittedEdit.replacement)) this.removeVertex(snapshot.submittedEdit.replacement);
     this.entries = [...byId.values()];
     if (changed) this.reorder();
     const previousCompleteness = this.completeness;
     this.completeness = this.entries.some(e => e.stable) || this.quarantine.length ? 'partial' : 'unknown';
     if (changed || previousCompleteness !== this.completeness) this.cacheRevision++;
-    return !!reset;
+    return reset || edited;
   }
   private markLimit(reason: 'entries' | 'characters'): boolean {
     if (this.limitReason !== null) return false;
@@ -444,14 +541,15 @@ export interface NavigationAdapter {
   readonly collectionFinished?: boolean;
   readonly collectionWaitExpired?: boolean;
   mounted(id: string): boolean;
-  locate(id: string, signal: AbortSignal): boolean | Promise<boolean>;
+  locate(id: string, signal: AbortSignal): boolean | Promise<boolean | 'unstable'> | 'unstable';
   load(direction: 'older' | 'newer', signal: AbortSignal, timeout: number, targetId?: string | null): Promise<boolean>;
   direction(id: string): 'older' | 'newer';
+  distanceTo?(id: string): number | null;
   reverseUnconfirmed?(id: string): boolean;
 }
 export interface Limits { totalMs: number; collectionTotalMs?: number; batches: number; collectionBatches?: number; batchMs: number; noProgress: number; }
 export const NAV_LIMITS: Limits = { totalMs: 60_000, collectionTotalMs: 600_000, batches: 60, collectionBatches: 4800, batchMs: 8_000, noProgress: 3 };
-export type NavStopReason = 'none' | 'located' | 'not-found' | 'stalled' | 'boundary' | 'wait-limit' | 'batch-limit' | 'time-limit' | 'batch-timeout' | 'cancelled' | 'unsupported';
+export type NavStopReason = 'none' | 'located' | 'not-found' | 'stalled' | 'unstable' | 'boundary' | 'wait-limit' | 'batch-limit' | 'time-limit' | 'batch-timeout' | 'cancelled' | 'unsupported';
 export class Navigator {
   state: NavState = 'idle';
   lastStopReason: NavStopReason = 'none';
@@ -469,18 +567,18 @@ export class Navigator {
     const live = () => generation === this.generation && !controller.signal.aborted;
     const started = performance.now();
     const override = typeof collectionTotalMs === 'number' && Number.isFinite(collectionTotalMs) && collectionTotalMs > 0
-      ? Math.min(600_000, collectionTotalMs) : undefined;
+      ? Math.min(MAX_COLLECTION_MINUTES * 60_000, collectionTotalMs) : undefined;
     const totalMs = id === null ? override ?? this.limits.collectionTotalMs ?? this.limits.totalMs : this.limits.totalMs;
     this.lastStopReason = 'none'; this.setState('loading');
     let totalExpired = false;
     const totalTimer = setTimeout(() => { totalExpired = true; controller.abort(); }, totalMs);
-    const batchLimit = id === null ? this.limits.collectionBatches ?? this.limits.batches : this.limits.batches;
+    let batchLimit = id === null ? this.limits.collectionBatches ?? this.limits.batches : this.limits.batches;
     // Timer delays round fractional milliseconds. Track which bound is active
     // instead of guessing its origin from the elapsed time after it fires.
     let activeDeadline: 'time-limit' | 'batch-timeout' = 'time-limit';
     const timeoutReason = (): NavStopReason => totalExpired ? 'time-limit' : activeDeadline;
     try {
-      let stalls = 0;
+      let stalls = 0, closest = id === null ? Infinity : this.adapter.distanceTo?.(id) ?? Infinity;
       for (let batch = 0; batch <= batchLimit; batch++) {
         if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
         if (id !== null && this.adapter.mounted(id)) {
@@ -488,6 +586,7 @@ export class Navigator {
           const located = await boundedLoad(() => Promise.resolve(this.adapter.locate(id, controller.signal)), controller,
             Math.max(1, totalMs - (performance.now() - started)));
           if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
+          if (located === 'unstable') return this.finish('not-found', generation, 'unstable');
           if (located) return this.finish('located', generation, 'located');
           // scrollIntoView can evict or replace a mounted node before exact-ID
           // verification finishes. A failed attempt is not proof of absence;
@@ -515,6 +614,13 @@ export class Navigator {
         );
         if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
         stalls = progressed ? 0 : stalls + 1;
+        // A new closest position in confirmed order earns another step. Revisits
+        // and renderer churn cannot keep expanding the budget.
+        const distance = progressed && id !== null ? this.adapter.distanceTo?.(id) : null;
+        if (typeof distance === 'number' && distance < closest) {
+          closest = distance;
+          batchLimit++;
+        }
       }
       return this.finish('timed-out', generation, 'batch-limit');
     } catch (error) {
@@ -533,7 +639,7 @@ export class Navigator {
 }
 
 class DeadlineError extends Error {}
-async function boundedLoad(load: () => Promise<boolean>, controller: AbortController, timeout: number): Promise<boolean> {
+async function boundedLoad<T>(load: () => Promise<T>, controller: AbortController, timeout: number): Promise<T> {
   const signal = controller.signal;
   if (signal.aborted) throw new DeadlineError();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -558,6 +664,6 @@ export function validMessage(value: unknown): value is RuntimeMessage {
   if (v.kind === 'settings:set') return keys.length === 2 && typeof v.expanded === 'boolean';
   if (v.kind === 'auto:set') return keys.length === 2 && typeof v.enabled === 'boolean';
   if (v.kind === 'collection:set') return validCollectionMinutes(v.minutes) &&
-    (Object.hasOwn(v, 'waitMinutes') ? exactKeys(v, ['kind', 'minutes', 'waitMinutes']) && validCollectionMinutes(v.waitMinutes) : exactKeys(v, ['kind', 'minutes']));
+    (Object.hasOwn(v, 'waitMinutes') ? exactKeys(v, ['kind', 'minutes', 'waitMinutes']) && validCollectionWaitMinutes(v.waitMinutes) : exactKeys(v, ['kind', 'minutes']));
   return false;
 }
