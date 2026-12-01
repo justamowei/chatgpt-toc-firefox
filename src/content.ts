@@ -58,7 +58,11 @@ function start(): Instance {
   const footer = make('footer');
   const earlier = button('收集整段對話', () => { void navigate(null); }); earlier.id = 'toc-earlier';
   const back = button('回到剛才位置', () => { void restore(); }); back.id = 'toc-back';
-  const stop = button('停止', cancel); stop.id = 'toc-stop';
+  const stop = button('停止', () => {
+    const wasWaiting = collecting && adapter.headQuietMs > 0 && navigator.state === 'loading';
+    cancel();
+    if (wasWaiting) status.textContent = `已結束等待，保留本頁已收錄的 ${store.entries.length} 則提問。完整歷史尚未核對。`;
+  }); stop.id = 'toc-stop';
   const settings = button('設定', () => { void browser.runtime.sendMessage({ kind: 'options:open' }).catch(() => { if (alive) status.textContent = '無法開啟設定，請從 Firefox 附加元件頁開啟。'; }); });
   const copyDirectory = button('複製目錄', () => { void copyThisDirectory(); }); copyDirectory.id = 'toc-copy';
   copyDirectory.title = '複製此對話目前收錄的提問全文';
@@ -87,7 +91,7 @@ function start(): Instance {
     diagnosis.textContent = JSON.stringify({ version: browser.runtime.getManifest().version, revision: BUILD_REVISION, collected: store.entries.length,
       observed: store.retainedCount, mounted: store.mounted.size, quarantined: store.quarantine.reduce((n, g) => n + g.entries.length, 0),
       limitReason: store.limitReason, quarantineReasons: [...new Set(store.quarantine.map(group => group.reason))],
-      navigation: adapter.diagnostic(), observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
+      navigation: { ...adapter.diagnostic(), stopReason: navigator.lastStopReason }, observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
   }); diagnose.id = 'toc-diagnose';
   footer.append(earlier, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
   const hint = make('div', 'hint', 'Shift＋O 開啟 · Esc 收合');
@@ -97,6 +101,7 @@ function start(): Instance {
   const navigator = new Navigator(adapter, state => {
     if (!alive) return;
     host.dataset.navigation = state; status.textContent = labels[state]; stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
+    stop.textContent = '停止';
     if (navigator.lastStopReason === 'unstable') status.textContent = '已找到這則訊息，但頁面捲動位置未穩定。';
     if (state === 'idle' && navigator.lastStopReason === 'wait-limit') status.textContent =
       `已等待 ${collectionSettings.collectionWaitMinutes} 分鐘，暫無較早提問。本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則，完整歷史尚未核對。`;
@@ -249,12 +254,14 @@ function start(): Instance {
       cancel(); status.textContent = '已達本機保留上限，收集已停止；已收錄資料仍可搜尋。';
     }
     host.setAttribute('data-theme', document.documentElement.classList.contains('dark') ? 'dark' : document.documentElement.classList.contains('light') ? 'light' : 'system');
-    if (navigator.state === 'loading') status.textContent = collecting
-      ? adapter.headQuietMs > 0
-        ? `已到目前載入範圍頂端，等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）· 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則。`
-        : `正在向上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`
-      : adapter.lastLoadReport.phase === 'jump' ? '正在跳至已觀察的位置，等待目標重新掛載…'
-      : adapter.lastLoadReport.phase === 'refine' ? '正在修正跳轉位置，核對目標訊息…' : '正在尋找目標附近的訊息…';
+    if (navigator.state === 'loading') {
+      stop.textContent = collecting && adapter.headQuietMs > 0 ? '結束等待' : '停止';
+      status.textContent = collecting
+        ? adapter.headQuietMs > 0
+          ? `已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`
+          : `正在向上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`
+        : adapter.lastLoadReport.phase === 'jump' ? '正在前往目標附近，等待訊息掛載…' : '正在尋找目標附近的訊息…';
+    }
   }
   function refresh(direction?: 'older' | 'newer'): void {
     collect(direction);

@@ -6,7 +6,7 @@ import { CollectionBoundaryWitness, type BoundaryStatus } from './collection-pol
 type Direction = 'older' | 'newer';
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
 const promptText = (value: string): string => value.normalize('NFC').replace(/\s+/g, ' ').trim();
-export interface LoadReport { phase: 'scan' | 'answer' | 'jump' | 'refine' | 'head' | 'sweep'; added: number; steps: number; }
+export interface LoadReport { phase: 'scan' | 'jump' | 'head'; added: number; steps: number; }
 type Attempt = { method: string; before: number; requested: number; after: number; heightBefore: number; heightAfter: number; scrollEvents: number; replaced: boolean;
   boundary?: BoundaryStatus };
 export class DomAdapter implements NavigationAdapter {
@@ -30,6 +30,8 @@ export class DomAdapter implements NavigationAdapter {
   private reversedUnconfirmed = false;
   private hintEpoch = -1;
   private geometry = new HeightLedger();
+  private geometryRoot: HTMLElement | null = null;
+  private triedMeasuredJump = false;
   private adjacent = new Map<string, string>();
   private collection: { waitMs: number; boundary: CollectionBoundaryWitness; lastRenderActivity: number; anchor?: { root: HTMLElement; signature: string } } | null = null;
   private lastAttempt: Attempt | null = null;
@@ -216,8 +218,8 @@ export class DomAdapter implements NavigationAdapter {
     }
     return ids;
   }
-  nearestVisiblePrompt(): string | undefined {
-    const root = this.scroller(this.nodes.values().next().value), viewport = this.viewport(root);
+  nearestVisiblePrompt(root = this.scroller(this.nodes.values().next().value)): string | undefined {
+    const viewport = this.viewport(root);
     let choice: string | undefined, distance = Infinity;
     for (const [id, node] of this.nodes) if (this.store.mounted.has(id) && node.isConnected && root.contains(node)) {
       const rect = node.getBoundingClientRect();
@@ -262,16 +264,19 @@ export class DomAdapter implements NavigationAdapter {
       (!turnNodes.length ? scrollable.find(outsideTurn) : undefined) ??
       stationary ?? document.scrollingElement as HTMLElement ?? document.documentElement;
   }
-  // Height measurements remain diagnostic; anchor walking never navigates
-  // using stale absolute positions in ChatGPT's changing virtual height model.
   remember(): void {
-    if (this.hintEpoch !== this.store.epoch) { this.geometry.reset(); this.adjacent.clear(); this.collection = null; this.hintEpoch = this.store.epoch; }
+    if (this.hintEpoch !== this.store.epoch) { this.geometry.reset(); this.geometryRoot = null; this.adjacent.clear(); this.collection = null; this.hintEpoch = this.store.epoch; }
     const scroller = this.scroller(this.nodes.values().next().value);
     const top = scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
-    const measured = readTurns().filter(t => t.stableId && t.node.isConnected).map(t => {
+    const measured = readTurns().filter(t => t.stableId && t.node.isConnected && scroller.contains(t.node)).map(t => {
       const rect = t.node.getBoundingClientRect();
       return { id: t.stableId!, role: t.role, y: scroller.scrollTop + rect.top - top, height: rect.height };
     });
+    if (!measured.length) return;
+    if (this.geometryRoot !== scroller) {
+      this.geometry.reset();
+      this.geometryRoot = scroller;
+    }
     // With confirmed global order, preserve adjacent spans across gappy windows
     // and pinned tail turns. While order is ambiguous, record local DOM pairs;
     // an inserted ID invalidates their successor until both endpoints coexist.
@@ -280,7 +285,7 @@ export class DomAdapter implements NavigationAdapter {
   }
   begin(waitMs?: number): void {
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
-    this.lastGap = null;
+    this.lastGap = null; this.triedMeasuredJump = false;
     this.lastAttempt = null; this.lastLoadReport = { phase: waitMs !== undefined ? 'head' : 'scan', added: 0, steps: 0 };
     this.collection = waitMs !== undefined ? { waitMs, boundary: new CollectionBoundaryWitness(), lastRenderActivity: -Infinity } : null;
   }
@@ -293,7 +298,8 @@ export class DomAdapter implements NavigationAdapter {
     const root = this.scroller(this.nodes.values().next().value);
     return { scroll: { tag: root.tagName, marked: root.hasAttribute('data-scroll-root'), overflow: getComputedStyle(root).overflowY,
       client: root.clientHeight, width: root.clientWidth, height: root.scrollHeight, top: root.scrollTop, connected: root.isConnected },
-      prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size, collection: this.collection ? 'head' : null, lastAttempt: this.lastAttempt };
+      prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
+      collection: this.collection ? 'head' : null, load: this.lastLoadReport, lastAttempt: this.lastAttempt };
   }
   private top(node: HTMLElement): number {
     const scroller = this.scroller(node);
@@ -457,6 +463,13 @@ export class DomAdapter implements NavigationAdapter {
     if (this.reversedUnconfirmed || this.directionHint(id) !== null) return false;
     this.reversedUnconfirmed = true; this.unconfirmedDirection = 'newer'; return true;
   }
+  distanceTo(id: string): number | null {
+    const anchor = this.nearestVisiblePrompt();
+    if (!anchor) return null;
+    const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
+    const offset = this.store.seekOffset(targetId, [anchor]);
+    return offset === null ? null : Math.abs(offset);
+  }
   private directionHint(id: string): Direction | null {
     const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
     const scroller = this.scroller(this.nodes.values().next().value);
@@ -536,6 +549,18 @@ export class DomAdapter implements NavigationAdapter {
     const top = root.scrollTop + (lower + upper) / 2 - (this.viewport(root).top + root.clientHeight / 2);
     return { root, older: olderId, newer: newerId, top };
   }
+  private measuredJump(root: HTMLElement, id: string, direction: Direction): number | null {
+    if (this.triedMeasuredJump || root !== this.geometryRoot || this.returnWitness?.id === id) return null;
+    const anchorId = this.nearestVisiblePrompt(root);
+    const segment = this.store.segments.find(part => part.ordered && part.ids.includes(id));
+    if (!anchorId || !segment?.ids.includes(anchorId)) return null;
+    const anchor = this.nodes.get(anchorId)!;
+    const y = root.scrollTop + anchor.getBoundingClientRect().top - this.viewport(root).top;
+    const top = this.geometry.estimate(id, [{ id: anchorId, y }], segment.ids, root.clientWidth);
+    if (top === null || top < 0 || top > root.scrollHeight - root.clientHeight) return null;
+    const distance = direction === 'older' ? root.scrollTop - top : top - root.scrollTop;
+    return distance >= 2 * root.clientHeight ? top : null;
+  }
   private boundaryLoading(root: HTMLElement, viewport: { top: number; bottom: number }): boolean {
     // Hidden progress placeholders never describe pending visible history.
     // Root/main busy flags and visible loaders in the conversation do.
@@ -562,12 +587,14 @@ export class DomAdapter implements NavigationAdapter {
     const window = this.frontier(root), edge = direction === 'older' ? window[0] : window.at(-1);
     const signature = (items: typeof window) => items.flatMap(item => item.ids).join('|');
     const beforeSignature = signature(window), before = new Set(this.store.entries.map(e => e.id));
+    const beforeWindow = new Set(window.flatMap(item => item.ids));
     const gap = targetId === null ? null : this.mountedGap(root, targetId);
     const previousGap = this.lastGap;
-    const phase: LoadReport['phase'] = targetId === null && this.collection ? direction === 'older' ? 'head' : 'sweep' : 'scan';
+    const jump = targetId === null || gap ? null : this.measuredJump(root, targetId, direction);
+    const phase: LoadReport['phase'] = jump !== null ? 'jump' : targetId === null && this.collection ? 'head' : 'scan';
     this.lastLoadReport = { phase, added: this.lastLoadReport.added, steps: this.lastLoadReport.steps + 1 };
     this.loadDirection = direction; this.loadSignal = signal;
-    const attempt: Attempt = { method: gap ? 'between-mounted-prompts' : edge ? 'mounted-edge-anchor' : 'wait-for-mounted-anchor', before: root.scrollTop,
+    const attempt: Attempt = { method: jump !== null ? 'measured-jump' : gap ? 'between-mounted-prompts' : edge ? 'mounted-edge-anchor' : 'wait-for-mounted-anchor', before: root.scrollTop,
       requested: root.scrollTop, after: root.scrollTop, heightBefore: root.scrollHeight, heightAfter: root.scrollHeight, scrollEvents: 0, replaced: false };
     this.lastAttempt = attempt;
     const observeScroll = () => { attempt.scrollEvents++; };
@@ -598,7 +625,12 @@ export class DomAdapter implements NavigationAdapter {
       // now-trailing edge in the opposite direction.
       const movesTowardTarget = edgeRect && (direction === 'older'
         ? edgeRect.top < startViewport.top - 2 : edgeRect.bottom > startViewport.bottom + 2);
-      if (gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
+      if (jump !== null) {
+        this.triedMeasuredJump = true;
+        this.observe?.('plugin-measured-jump', targetId ?? undefined);
+        attempt.requested = jump;
+        this.scrollConversation(root, jump);
+      } else if (gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
         gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2)) {
         this.lastGap = gap;
         this.observe?.('plugin-gap', targetId ?? undefined);
@@ -631,7 +663,7 @@ export class DomAdapter implements NavigationAdapter {
           if (currentSignature !== last) { last = currentSignature; changedSince = performance.now(); }
           const boundary = direction === 'older' ? current[0] : current.at(-1);
           const viewport = this.viewport(currentRoot), rect = boundary?.node.getBoundingClientRect();
-          const loading = this.boundaryLoading(currentRoot, viewport);
+          const loading = collection ? this.boundaryLoading(currentRoot, viewport) : false;
           const physical = !!rect && (direction === 'older'
             ? currentRoot.scrollTop <= 2 && rect.top >= viewport.top - 2 && rect.top < viewport.bottom
             : currentRoot.scrollTop + currentRoot.clientHeight >= currentRoot.scrollHeight - 2 && rect.bottom <= viewport.bottom + 2 && rect.bottom > viewport.top);
@@ -640,14 +672,27 @@ export class DomAdapter implements NavigationAdapter {
             geometry: [currentRoot.scrollHeight, currentRoot.clientHeight, currentRoot.clientWidth, currentRoot.scrollTop,
               viewport.top, viewport.bottom, rect?.top ?? NaN, rect?.bottom ?? NaN] });
           if (boundaryStatus) attempt.boundary = { ...boundaryStatus, stableMs: Math.round(boundaryStatus.stableMs) };
-          if (current.length && (added > 0 || currentSignature !== beforeSignature) && elapsed >= 320 && performance.now() - changedSince >= 160) {
+          if (targetId !== null && this.mounted(targetId)) { this.lastLoadReport.added += added; finish(true); return; }
+          // An overlapping window with a new leading edge is enough to
+          // continue walking after a second sample confirms the same IDs.
+          const advanced = !!boundary && currentRoot === root &&
+            boundary.ids.every(id => !beforeWindow.has(id)) && current.some(item => item.ids.some(id => beforeWindow.has(id)));
+          const quiet = now - changedSince;
+          if (current.length && (advanced && quiet >= 50 ||
+            (added > 0 || currentSignature !== beforeSignature) && elapsed >= 320 && quiet >= 160)) {
             this.lastLoadReport.added += added;
             finish(true); return;
           }
-          if (targetId !== null && this.mounted(targetId)) { this.lastLoadReport.added += added; finish(added > 0 || currentSignature !== beforeSignature); return; }
+          // Some renderers only mount at the live edge. If a measured probe
+          // leaves that same window in place, resume from the original anchor.
+          if (jump !== null && elapsed >= 900 && currentRoot === root && currentSignature === beforeSignature &&
+            root.scrollHeight === attempt.heightBefore && Math.abs(root.scrollTop - jump) < 2) {
+            this.scrollConversation(root, attempt.before);
+            finish(false); return;
+          }
           // Continue through slow mounts. The configured collection wait
           // applies after the loaded boundary remains quiet.
-          if (!gap && currentSignature === beforeSignature && boundary?.node.isConnected && rect && ((collection ? !physical && currentRoot.scrollTop > 2 && elapsed - lastNudgeAt >= 640 : !nudged && elapsed >= 640))) {
+          if (jump === null && !gap && currentSignature === beforeSignature && boundary?.node.isConnected && rect && ((collection ? !physical && currentRoot.scrollTop > 2 && elapsed - lastNudgeAt >= 640 : !nudged && elapsed >= 640))) {
             nudged = true; lastNudgeAt = elapsed;
             // Once anchored, continue from the current position; never re-align the
             // same shell between batches.
@@ -665,9 +710,9 @@ export class DomAdapter implements NavigationAdapter {
             finish(added > 0 || currentSignature !== beforeSignature); return;
           }
           if (elapsed >= Math.max(0, timeout - 200)) { finish(false); return; }
-          timer = setTimeout(poll, 80);
+          timer = setTimeout(poll, physical && collection ? 240 : 64);
         };
-        signal.addEventListener('abort', aborted, { once: true }); timer = setTimeout(poll, 80);
+        signal.addEventListener('abort', aborted, { once: true }); timer = setTimeout(poll, 64);
       });
     } finally {
       renderObserver?.disconnect();

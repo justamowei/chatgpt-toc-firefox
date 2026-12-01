@@ -12,6 +12,25 @@ const snap = (entries, branch = 'branch-A', context = '/c/synthetic') => ({ entr
 const ids = store => store.entries.map(e => e.id);
 const limits = { totalMs: 100, batches: 3, batchMs: 25, noProgress: 3 };
 
+test('navigation extends the batch budget only at a new closest ordered position', async () => {
+  for (const [route, expected, steps] of [
+    [[5, 4, 3, 2, 1, 0], 'located', 5],
+    [[5, 4, 6, 4, 7], 'timed-out', 4],
+  ]) {
+    let step = 0;
+    const navigator = new Navigator({
+      mounted: () => route[step] === 0,
+      locate: () => true,
+      direction: () => 'older',
+      distanceTo: () => route[step],
+      load: async () => { step++; return true; },
+    }, () => {}, { ...limits, totalMs: 500 });
+    assert.equal(await navigator.run('target'), expected);
+    assert.equal(step, steps);
+    assert.equal(navigator.lastStopReason, expected === 'located' ? 'located' : 'batch-limit');
+  }
+});
+
 test('standalone author labels do not become live or observed entries', () => {
   const s = new IndexStore();
   const first = entry('first', '你說：這是正文');

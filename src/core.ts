@@ -187,17 +187,20 @@ export class IndexStore {
     if (!this.ordered) return undefined;
     for (let i = this.entries.length - 1; i >= 0; i--) if (this.entries[i].stable) return this.entries[i].id;
   }
-  seekDirection(id: string, anchorIds: Iterable<string> = this.mounted): 'older' | 'newer' | null {
-    const target = this.entries.findIndex(entry => entry.id === id);
-    if (target < 0 || !this.canSeek(id)) return null;
+  seekOffset(id: string, anchorIds: Iterable<string> = this.mounted): number | null {
+    if (!this.canSeek(id)) return null;
     const segment = this.segments.find(part => part.ordered && part.ids.includes(id));
     if (!segment) return null;
     const targetRank = segment.ids.indexOf(id);
     for (const anchorId of anchorIds) {
       const anchorRank = segment.ids.indexOf(anchorId);
-      if (anchorRank >= 0 && anchorRank !== targetRank) return targetRank < anchorRank ? 'older' : 'newer';
+      if (anchorRank >= 0 && anchorRank !== targetRank) return targetRank - anchorRank;
     }
     return null;
+  }
+  seekDirection(id: string, anchorIds: Iterable<string> = this.mounted): 'older' | 'newer' | null {
+    const offset = this.seekOffset(id, anchorIds);
+    return offset === null ? null : offset < 0 ? 'older' : 'newer';
   }
   exportState(): StoredIndex {
     const copy = (entries: Entry[]) => entries.filter(entry => entry.stable).map(({ id, text, slot }) => ({
@@ -541,6 +544,7 @@ export interface NavigationAdapter {
   locate(id: string, signal: AbortSignal): boolean | Promise<boolean | 'unstable'> | 'unstable';
   load(direction: 'older' | 'newer', signal: AbortSignal, timeout: number, targetId?: string | null): Promise<boolean>;
   direction(id: string): 'older' | 'newer';
+  distanceTo?(id: string): number | null;
   reverseUnconfirmed?(id: string): boolean;
 }
 export interface Limits { totalMs: number; collectionTotalMs?: number; batches: number; collectionBatches?: number; batchMs: number; noProgress: number; }
@@ -568,13 +572,13 @@ export class Navigator {
     this.lastStopReason = 'none'; this.setState('loading');
     let totalExpired = false;
     const totalTimer = setTimeout(() => { totalExpired = true; controller.abort(); }, totalMs);
-    const batchLimit = id === null ? this.limits.collectionBatches ?? this.limits.batches : this.limits.batches;
+    let batchLimit = id === null ? this.limits.collectionBatches ?? this.limits.batches : this.limits.batches;
     // Timer delays round fractional milliseconds. Track which bound is active
     // instead of guessing its origin from the elapsed time after it fires.
     let activeDeadline: 'time-limit' | 'batch-timeout' = 'time-limit';
     const timeoutReason = (): NavStopReason => totalExpired ? 'time-limit' : activeDeadline;
     try {
-      let stalls = 0;
+      let stalls = 0, closest = id === null ? Infinity : this.adapter.distanceTo?.(id) ?? Infinity;
       for (let batch = 0; batch <= batchLimit; batch++) {
         if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
         if (id !== null && this.adapter.mounted(id)) {
@@ -610,6 +614,13 @@ export class Navigator {
         );
         if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
         stalls = progressed ? 0 : stalls + 1;
+        // A new closest position in confirmed order earns another step. Revisits
+        // and renderer churn cannot keep expanding the budget.
+        const distance = progressed && id !== null ? this.adapter.distanceTo?.(id) : null;
+        if (typeof distance === 'number' && distance < closest) {
+          closest = distance;
+          batchLimit++;
+        }
       }
       return this.finish('timed-out', generation, 'batch-limit');
     } catch (error) {
