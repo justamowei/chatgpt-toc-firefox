@@ -1,9 +1,12 @@
 import { IndexStore, type Entry, type NavigationAdapter, type Position, type Snapshot } from './core';
 import { FIXTURE } from './config';
 import { readTurns } from './turns';
-import { HeightLedger } from './geometry';
+import { estimateRankTop, HeightLedger } from './geometry';
 import { CollectionBoundaryWitness, type BoundaryStatus } from './collection-policy';
 type Direction = 'older' | 'newer';
+type MountedWindow = { node: HTMLElement; ids: string[] }[];
+type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
+type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[] };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
 const promptText = (value: string): string => value.normalize('NFC').replace(/\s+/g, ' ').trim();
 export interface LoadReport { phase: 'scan' | 'jump' | 'head'; added: number; steps: number; }
@@ -32,6 +35,8 @@ export class DomAdapter implements NavigationAdapter {
   private geometry = new HeightLedger();
   private geometryRoot: HTMLElement | null = null;
   private triedMeasuredJump = false;
+  private triedMessageAnchor = false;
+  private rankProbe: RankProbe | 'done' | null = null;
   private adjacent = new Map<string, string>();
   private collection: { waitMs: number; boundary: CollectionBoundaryWitness; lastRenderActivity: number; anchor?: { root: HTMLElement; signature: string } } | null = null;
   private lastAttempt: Attempt | null = null;
@@ -285,7 +290,7 @@ export class DomAdapter implements NavigationAdapter {
   }
   begin(waitMs?: number): void {
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
-    this.lastGap = null; this.triedMeasuredJump = false;
+    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null;
     this.lastAttempt = null; this.lastLoadReport = { phase: waitMs !== undefined ? 'head' : 'scan', added: 0, steps: 0 };
     this.collection = waitMs !== undefined ? { waitMs, boundary: new CollectionBoundaryWitness(), lastRenderActivity: -Infinity } : null;
   }
@@ -485,7 +490,7 @@ export class DomAdapter implements NavigationAdapter {
   private shell(node: HTMLElement): HTMLElement {
     return node.closest<HTMLElement>(turnScopeSelector) ?? node;
   }
-  private frontier(root: HTMLElement): { node: HTMLElement; ids: string[] }[] {
+  private frontier(root: HTMLElement): MountedWindow {
     const shells = new Map<HTMLElement, string[]>();
     for (const turn of readTurns()) if (turn.stableId && turn.node.isConnected) {
       const shell = this.shell(turn.node);
@@ -561,6 +566,66 @@ export class DomAdapter implements NavigationAdapter {
     const distance = direction === 'older' ? root.scrollTop - top : top - root.scrollTop;
     return distance >= 2 * root.clientHeight ? top : null;
   }
+  private messageAnchor(root: HTMLElement, id: string, window: MountedWindow): number | null {
+    if (this.triedMessageAnchor) return null;
+    const main = window[0]?.node.closest('main');
+    if (!main) return null;
+    const markers = [...main.querySelectorAll<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)].filter(node =>
+      root.contains(node) && node.matches('[data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"], [data-turn="user"]') &&
+      !node.closest('aside, nav, form, [hidden], [inert], [aria-hidden="true"], [data-turn="assistant"], [data-message-author-role="assistant"], [data-conversation-role="assistant"]') &&
+      getComputedStyle(node).visibility === 'visible' && node.getBoundingClientRect().height > 0);
+    if (markers.length !== 1) return null;
+    const top = root.scrollTop + markers[0].getBoundingClientRect().top - this.viewport(root).top;
+    return Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
+  }
+  private rankJump(root: HTMLElement, id: string, window: MountedWindow): number | null {
+    if (this.triedMeasuredJump || this.triedMessageAnchor || this.rankProbe === 'done') return null;
+    const segment = this.store.segments.find(part => part.ordered && part.ids.includes(id));
+    if (!segment || segment.ids.length < 8) return null;
+    const viewport = this.viewport(root);
+    if (!window.some(item => {
+      const rect = item.node.getBoundingClientRect();
+      return rect.bottom > viewport.top && rect.top < viewport.bottom;
+    })) return null;
+    const { scrollHeight: extent, clientHeight: height, clientWidth: width } = root;
+    const probe = this.rankProbe ?? { root, extent, width, height, samples: new Map<string, number>(), requests: [] };
+    if (probe.root !== root || probe.width !== width || probe.height !== height || Math.abs(probe.extent - extent) > height / 4) {
+      this.rankProbe = 'done';
+      return null;
+    }
+    this.rankProbe = probe;
+    if (probe.requests.length >= 3) return null;
+    const ranks = new Map(segment.ids.map((promptId, rank) => [promptId, rank]));
+    const target = ranks.get(id)!;
+    const currentRanks: number[] = [];
+    for (const promptId of window.flatMap(item => item.ids)) {
+      const rank = ranks.get(promptId), node = this.nodes.get(promptId);
+      if (rank === undefined || !node || !this.mounted(promptId) || !root.contains(node)) continue;
+      currentRanks.push(rank);
+      probe.samples.set(promptId, root.scrollTop + node.getBoundingClientRect().top - viewport.top);
+    }
+    if (!currentRanks.length || (!probe.requests.length && currentRanks.some(rank => Math.abs(target - rank) < 5))) return null;
+    const samples = [...probe.samples].flatMap(([promptId, top]) => {
+      const rank = ranks.get(promptId);
+      return rank === undefined ? [] : [{ rank, top }];
+    });
+    const estimated = estimateRankTop(target, segment.ids.length, extent, samples);
+    if (estimated === null) return null;
+    const top = Math.max(0, Math.min(estimated, extent - height));
+    if (Math.abs(top - root.scrollTop) < height || probe.requests.some(previous => Math.abs(previous - top) < height / 2)) return null;
+    probe.requests.push(top);
+    return top;
+  }
+  private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction, hasGap: boolean): Jump | null {
+    if (target === null || !this.store.canSeek(target) || this.returnWitness?.id === target) return null;
+    const anchor = this.messageAnchor(root, target, window);
+    if (anchor !== null) return { method: 'message-anchor', top: anchor };
+    if (hasGap) return null;
+    const measured = this.measuredJump(root, target, direction);
+    if (measured !== null) return { method: 'measured-jump', top: measured };
+    const rank = this.rankJump(root, target, window);
+    return rank === null ? null : { method: 'rank-jump', top: rank };
+  }
   private boundaryLoading(root: HTMLElement, viewport: { top: number; bottom: number }): boolean {
     // Hidden progress placeholders never describe pending visible history.
     // Root/main busy flags and visible loaders in the conversation do.
@@ -590,11 +655,11 @@ export class DomAdapter implements NavigationAdapter {
     const beforeWindow = new Set(window.flatMap(item => item.ids));
     const gap = targetId === null ? null : this.mountedGap(root, targetId);
     const previousGap = this.lastGap;
-    const jump = targetId === null || gap ? null : this.measuredJump(root, targetId, direction);
+    const jump = this.planJump(root, targetId, window, direction, !!gap);
     const phase: LoadReport['phase'] = jump !== null ? 'jump' : targetId === null && this.collection ? 'head' : 'scan';
     this.lastLoadReport = { phase, added: this.lastLoadReport.added, steps: this.lastLoadReport.steps + 1 };
     this.loadDirection = direction; this.loadSignal = signal;
-    const attempt: Attempt = { method: jump !== null ? 'measured-jump' : gap ? 'between-mounted-prompts' : edge ? 'mounted-edge-anchor' : 'wait-for-mounted-anchor', before: root.scrollTop,
+    const attempt: Attempt = { method: jump?.method ?? (gap ? 'between-mounted-prompts' : edge ? 'mounted-edge-anchor' : 'wait-for-mounted-anchor'), before: root.scrollTop,
       requested: root.scrollTop, after: root.scrollTop, heightBefore: root.scrollHeight, heightAfter: root.scrollHeight, scrollEvents: 0, replaced: false };
     this.lastAttempt = attempt;
     const observeScroll = () => { attempt.scrollEvents++; };
@@ -626,10 +691,11 @@ export class DomAdapter implements NavigationAdapter {
       const movesTowardTarget = edgeRect && (direction === 'older'
         ? edgeRect.top < startViewport.top - 2 : edgeRect.bottom > startViewport.bottom + 2);
       if (jump !== null) {
-        this.triedMeasuredJump = true;
-        this.observe?.('plugin-measured-jump', targetId ?? undefined);
-        attempt.requested = jump;
-        this.scrollConversation(root, jump);
+        if (jump.method === 'measured-jump') this.triedMeasuredJump = true;
+        if (jump.method === 'message-anchor') this.triedMessageAnchor = true;
+        this.observe?.('plugin-' + jump.method, targetId ?? undefined);
+        attempt.requested = jump.top;
+        this.scrollConversation(root, jump.top);
       } else if (gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
         gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2)) {
         this.lastGap = gap;
@@ -686,7 +752,8 @@ export class DomAdapter implements NavigationAdapter {
           // Some renderers only mount at the live edge. If a measured probe
           // leaves that same window in place, resume from the original anchor.
           if (jump !== null && elapsed >= 900 && currentRoot === root && currentSignature === beforeSignature &&
-            root.scrollHeight === attempt.heightBefore && Math.abs(root.scrollTop - jump) < 2) {
+            root.scrollHeight === attempt.heightBefore && Math.abs(root.scrollTop - jump.top) < 2) {
+            if (jump.method === 'rank-jump') this.rankProbe = 'done';
             this.scrollConversation(root, attempt.before);
             finish(false); return;
           }

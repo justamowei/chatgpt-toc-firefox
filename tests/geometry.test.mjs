@@ -6,10 +6,18 @@ import { readFile } from 'node:fs/promises';
 const compiled = await transform(await readFile(new URL('../src/geometry.ts', import.meta.url), 'utf8'), {
   loader: 'ts', format: 'esm', target: 'es2022',
 });
-const { HeightLedger } = await import(`data:text/javascript;base64,${Buffer.from(compiled.code).toString('base64')}`);
+const { estimateRankTop, HeightLedger } = await import(`data:text/javascript;base64,${Buffer.from(compiled.code).toString('base64')}`);
 const user = (id, y, height = 30) => ({ id, role: 'user', y, height });
 const answer = (id, y, height) => ({ id, role: 'assistant', y, height });
 const order = ['a', 'b', 'c', 'd'];
+
+test('rank projection tightens its bounds with live samples and rejects contradictory positions', () => {
+  const tail = { rank: 83, top: 113000 };
+  assert.ok(estimateRankTop(22, 84, 114000, [tail]) > 29000);
+  assert.equal(estimateRankTop(22, 84, 114000, [tail, { rank: 28, top: 28000 }]), 22000);
+  assert.equal(estimateRankTop(22, 84, 114000, [{ rank: 21, top: 25000 }, { rank: 23, top: 1000 }]), null);
+  assert.equal(estimateRankTop(22, 84, 114000, [{ rank: 21, top: NaN }]), null);
+});
 
 test('GEOMETRY-01: actual user spans include differing answer heights, prompt heights and spacing', () => {
   const ledger = new HeightLedger();

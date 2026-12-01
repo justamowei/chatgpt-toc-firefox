@@ -5,15 +5,17 @@ const count = 84;
 const expected = Array.from({ length: count }, (_, i) => 'prompt-' + i);
 const baseline = process.env.TOC_LONG_NAV_BASELINE === '1';
 const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firefox-long-navigation', {
-  handleRequest(_request, response) {
+  handleRequest(request, response) {
+    const mode = new URL(request.url, 'http://localhost').pathname.split('/').at(-1);
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     response.end(`<!doctype html><meta charset="utf-8"><main data-scroll-root
       style="height:650px;overflow:auto;overflow-anchor:none"><div id="turns" style="position:relative"></div></main>
       <script>
-      const count = ${count}, root = document.querySelector('main'), turns = document.getElementById('turns');
+      const count = ${count}, mode = ${JSON.stringify(mode)}, root = document.querySelector('main'), turns = document.getElementById('turns');
+      const anchorMode = mode === 'long-anchor', rankMode = mode === 'long-rank', shiftedMode = mode === 'long-rank-shift';
       const tops = [], heights = [];
       const scrolls = [];
-      let start = count - 2, pending = null, byPosition = false, mountedWindows = 0;
+      let start = count - 2, pending = null, byPosition = anchorMode || rankMode || shiftedMode, mountedWindows = 0;
       function layout(extra = 0) {
         let total = 0;
         for (let i = 0; i < count; i++) {
@@ -38,6 +40,15 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
             turn.append(bubble);
             turns.append(turn);
           }
+        }
+        if (anchorMode && !(start <= 22 && 22 <= start + 1)) {
+          const shell = document.createElement('section');
+          shell.dataset.messageId = 'prompt-22';
+          shell.dataset.turn = 'user';
+          shell.style.cssText = 'position:absolute;inset-inline:16px;top:' + tops[22] + 'px;height:80px';
+          const duplicate = shell.cloneNode();
+          duplicate.hidden = true;
+          turns.append(duplicate, shell);
         }
         mountedWindows++;
       }
@@ -64,7 +75,7 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
       };
       window.fixtureStats = () => ({ top: root.scrollTop, mountedWindows });
       window.scrollTrace = () => scrolls.slice();
-      layout(); render(); root.scrollTop = tops.at(-1);
+      layout(anchorMode || shiftedMode ? 30000 : 0); render(); root.scrollTop = tops.at(-1);
       </script>`);
     return true;
   },
@@ -106,11 +117,11 @@ try {
   await driver.get(optionsUrl);
   await wait(() => js("return browser.scripting.getRegisteredContentScripts({ids:['chatgpt-toc']}).then(entries => entries.length === 1);"), 'fixture registration');
   const entries = expected.map((id, i) => ({ id, stable: true, text: 'Local prompt ' + i }));
-  const stateToSeed = {
-    version: 1, context: page('cache'), branch: null, entries,
+  const cachedStates = ['cache', 'anchor', 'rank', 'rank-shift'].map(suffix => ({
+    version: 1, context: page(suffix), branch: null, entries,
     segments: [{ ids: expected, ordered: true }], quarantine: [], limitReason: null,
-  };
-  await js("return browser.storage.local.set({'toc-index-v1': {version: 1, records: [{touched: 1, state: arguments[0]}]}});", stateToSeed);
+  }));
+  await js("return browser.storage.local.set({'toc-index-v1': {version: 1, records: arguments[0].map(state => ({touched: 1, state}))}});", cachedStates);
   await open('collect');
   await wait(async () => (await state()).ids.length === 2, 'cold directory');
   const started = Date.now();
@@ -165,6 +176,22 @@ try {
     const report = await diagnostic();
     assert.ok(report.navigation.load.steps > 60);
     assert.equal(report.navigation.stopReason, 'located');
+    for (const [mode, id, method, steps] of [
+      ['anchor', 'prompt-22', 'message-anchor', 1],
+      ['rank', 'prompt-3', 'rank-jump', 1],
+      ['rank-shift', 'prompt-22', 'rank-jump', 2],
+    ]) {
+      await open(mode);
+      await wait(async () => (await state()).ids.length === count, 'cold ' + mode + ' cache restored');
+      const targetMounted = await js("return [...document.querySelectorAll('[data-message-author-role=user]')].some(node => node.dataset.messageId === arguments[0]);", id);
+      assert.equal(targetMounted, false);
+      const result = await locate(id);
+      assert.equal(result.highlight, id, result.status);
+      const attempt = (await diagnostic()).navigation;
+      assert.equal(attempt.lastAttempt.method, method);
+      assert.equal(attempt.load.steps, steps);
+      console.log(JSON.stringify({ phase: mode, elapsedMs: result.elapsedMs, steps, highlight: id }));
+    }
   }
 } finally {
   await close();

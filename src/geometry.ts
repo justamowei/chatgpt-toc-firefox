@@ -2,6 +2,24 @@ export interface HeightObservation { id: string; role: 'user' | 'assistant'; y: 
 export interface MountedUserPosition { id: string; y: number; }
 export interface HeightDiagnostic { measuredTurns: number; measuredAnswers: number; measuredSpans: number; }
 
+// The scroll boundaries are provisional. Live prompt positions tighten the
+// estimate, and only a newly mounted body can confirm the destination.
+export function estimateRankTop(target: number, count: number, extent: number, samples: Iterable<{ rank: number; top: number }>): number | null {
+  if (!Number.isInteger(target) || target < 0 || target >= count || !Number.isFinite(extent) || extent <= 0) return null;
+  let lower = { rank: 0, top: 0 }, upper = { rank: count, top: extent };
+  let observed = false;
+  for (const point of samples) {
+    if (!Number.isInteger(point.rank) || point.rank < 0 || point.rank >= count ||
+      !Number.isFinite(point.top) || point.top < 0 || point.top > extent) continue;
+    observed = true;
+    if (point.rank <= target && point.rank >= lower.rank) lower = point;
+    if (point.rank >= target && point.rank <= upper.rank) upper = point;
+  }
+  if (!observed || lower.top > upper.top) return null;
+  if (lower.rank === upper.rank) return lower.top;
+  return lower.top + (upper.top - lower.top) * (target - lower.rank) / (upper.rank - lower.rank);
+}
+
 const MAX_MEASUREMENTS = 10_000;
 const MAX_SPANS = 5_000;
 const WIDTH_TOLERANCE = 8;
