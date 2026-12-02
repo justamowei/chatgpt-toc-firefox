@@ -1,6 +1,6 @@
 # 版本與 Git 管理規範
 
-生效日期：2026-10-07。此文件取代 development-plan.md 第 15 節中與版本、分支、tag、同步狀態衝突的旧規定。使用者要求 GitHub 私人儲存庫、每功能或時間 checkpoint commit；禁止在本機再次使用會崩潰的 Git Credential Manager。
+初版日期為 2026-10-07。此文件的現行規則優先於歷史紀錄。從 2026-12-03 起，以 `justamowei/chatgpt-toc-firefox` 為同步目標。每完成一個版本或修訂，提交原始碼、立即同步 GitHub，並核對遠端 commit SHA。Git Credential Manager 維持停用。
 
 ## 1. 版本號代表什麼
 
@@ -53,7 +53,7 @@
 2. 由開發者親自驗收改動：能在 Firefox 操作時，直接走一遍受影響的使用流程，核對結果。只在必要時補受影響的測試或既有回歸；不預設跑全套、不為小改動新增測試、不安排子代理驗收。文件改動只核對內容、差異與連結。
 3. 如驗收失敗，先修正，再重驗相關功能。若無法驗證真實 ChatGPT，明確區分本機測試通過與實際使用尚未驗證。正式穩定版的交付條件依第 1 節。
 4. 每完成一個功能、修正或文件變更就 Git commit；連續有效開發達 30 分鐘仍未完成時，先存 WIP commit。純等待不計。提交前確認差異、只加入相關檔案。
-5. 每個 checkpoint 同步 GitHub 私人儲存庫並核對遠端 SHA；依第 5 節避開本機 Git Credential Manager。提交訊息簡述實際變更；交付時交代改了什麼、怎麼驗收，以及有沒有未驗證項目。
+5. 每個已完成的 v 或 r 在當次工作中同步 GitHub 並核對遠端 SHA，無須等使用者再指示。已採用的修訂同步 `main`，待驗候選同步其工作分支。交付時標出對應 commit 與驗證範圍。
 
 ## 5. 雲端同步與恢復
 
@@ -64,13 +64,13 @@
 | SYNC_VERIFIED | 遠端分支指向原始本機 commit，annotated tag object SHA 和 peeled commit 均一致 |
 | BLOCKED | 已保存資料及已完成的驗證，明列拒絕／權限／認證原因；不能寫成已上雲完成 |
 
-每個 checkpoint 都應立即同步對應分支；失敗時保留原始 commit、最後成功 SHA 及待同步清單，不重寫歷史、不 force push、不刪除遠端分支。需要維護線只以 fast-forward 更新；遠端有新提交時先核對，不覆蓋他人工作。
+同步時保留原始 commit，只對指定分支做 fast-forward。遠端有新提交時先核對差異。同步失敗時，回報本機 SHA、最後核對的遠端 SHA 與具體阻礙。撤回動作依使用者授權處理指定的遠端版本標籤，版控目錄保留歷史紀錄及實際處理結果。
 
 本機 GCM 崩潰的限制延續：不再啟動本機 Git Credential Manager 或重試本機網路 Git 指令。必要時以 GitHub 連接器保存鏡像／bundle，再由一次性的 GitHub Actions Linux runner 讀取 bundle、核對來源、使用該次 job 的 GITHUB_TOKEN 同步原始 refs。恢復程式必須拒絕在本機執行；token 只在雲端 job 環境，不能寫入來源、remote URL 或輸出。
 
 雲端恢復只允許固定版本目錄指定的 tags、已明列的 feat/fix 工作分支、當前維護線及 main 的規範文件。功能 checkpoint 可先只同步該次工作分支；經驗收選定交付後再同步維護線與新 annotated tag。預先驗證所有 refs；產品 refs 以 atomic、非 force 更新。失敗不移動既有 tag，也不以來源鏡像 commit 假冒原始 SHA。
 
-私人狀態保持；建立 Git tag 與維護分支不等於公開 GitHub Release、正式簽章或上架。公開發佈與簽章仍需另外明確授權。
+版本標籤指向固定的來源快照，維護分支可繼續前進。GitHub Release、Mozilla 簽章和商店上架是獨立的交付動作。新增標籤前核對 manifest、package、lockfile 及修訂紀錄。
 
 2026-12-02，使用者明確同意將 v0.3.8 r14 原始碼及提交歷史同步到公開儲存庫 `justamowei/chatgpt-toc-firefox` 的 `main`。
 
