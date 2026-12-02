@@ -1,29 +1,31 @@
-# ChatGPT 對話導航器（Firefox 優先）
+# ChatGPT 對話導航器
 
-`main` 採用使用者確認的 **v0.3.8 r14**，build revision 為 `2026-12-02-v038-r14`，程式碼來源為 `da11f11291e2c09e70ec3545e7514a367a7627b4`。
+這個 Firefox 擴充功能會在 ChatGPT 對話旁建立一份提問目錄。讀長對話時，可以搜尋自己問過的問題、跳到原文，再回到剛才的閱讀位置。
 
-在 ChatGPT 對話頁面建立本機提問目錄，提供搜尋、定位、歷史收集與複製。r14 加快長對話的收集及跳轉，能在抵達目前載入範圍頂端後手動結束等待。獨立作者標籤會在收錄及讀取舊快取時排除，編輯送出後會更新目錄。
+## 安裝
 
-[r14 驗證紀錄](docs/prompt-group-navigation.md#v038-r14) · [Firefox 安裝](docs/install-firefox.md) · [開發規劃](docs/development-plan.md) · [版本規範](docs/version-policy.md) · [版本目錄](docs/versions.md)
-
-## 建置與安裝
-
-使用 Node.js 24.12.0 與 npm 11.6.2，在專案根目錄執行：
+需要 Firefox 140 或更新版本，以及 Node.js 24 與 npm。下載或複製這個儲存庫後，在專案目錄執行以下命令。
 
 ```sh
 npm ci
 npm run build:firefox
-npm run package:firefox
 ```
 
-建置結果位於 `dist/firefox`，未簽章 ZIP 位於 `artifacts/packages`。在 `about:debugging#/runtime/this-firefox` 選「載入暫時附加元件」，開啟 `dist/firefox/manifest.json`，再重新整理 ChatGPT 分頁。在「頁面診斷」核對版本 `0.3.8` 與 revision `2026-12-02-v038-r14`。
+1. 在 Firefox 開啟 `about:debugging#/runtime/this-firefox`。
+2. 點選「載入暫時附加元件」，選擇 `dist/firefox/manifest.json`。
+3. 開啟或重新整理 ChatGPT 對話頁面。
 
-長期安裝需使用 Mozilla 簽章的 XPI。[Firefox 安裝說明](docs/install-firefox.md)
+暫時安裝會在 Firefox 重啟後移除。需要長期安裝時，請使用 Mozilla 簽章的 XPI。[Firefox 安裝與簽章說明](docs/install-firefox.md) · [歷史版本](docs/versions.md)
 
-## 日常開發
+## 使用方式
 
-每個功能或修正完成後，或每 30 分鐘有效開發提交 Git 並依專案規範同步。[現行開發流程](docs/development-plan.md)
+- 點右側的「目錄」或按 **Shift+O**，展開提問清單。按 **Esc** 收合。
+- 搜尋已收錄的提問，點選結果就會跳到對應的訊息。定位後可按「回到剛才位置」。
+- 想往前收錄較早的訊息，可以先捲到對話底部，再按「收集整段對話」。收集從目前位置向上進行，範圍取決於 ChatGPT 在頁面載入的訊息，可隨時停止。
+- 「複製目錄」可複製目前收錄的提問。「設定」可調整自動啟用和收集等待時間。
 
-## Reproduce the Firefox package for Mozilla review
+提問與設定存放在 Firefox 的本機儲存空間。目錄涵蓋擴充功能在此對話已收錄的提問。
 
-The build environment is Windows x64 with Node.js 24.12.0 and npm 11.6.2. Run the three commands above from the extracted source root. The lockfile pins the build dependencies, and the build uses checked-in source without credentials.
+## 建置 ZIP
+
+建置完成後，執行 `npm run package:firefox`。未簽章的 ZIP 會放在 `artifacts/packages`，可用 Firefox 的暫時安裝功能載入。
