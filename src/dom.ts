@@ -10,6 +10,7 @@ type MountedWindow = { node: HTMLElement; ids: string[] }[];
 type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
 type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[] };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
+const clampScrollTop = (root: HTMLElement, top: number): number => Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
 const promptText = (value: string): string => value.normalize('NFC').replace(/\s+/g, ' ').trim();
 export interface LoadReport { phase: 'scan' | 'jump' | 'head'; added: number; steps: number; }
 type Attempt = { method: string; before: number; requested: number; after: number; heightBefore: number; heightAfter: number; scrollEvents: number; replaced: boolean;
@@ -314,7 +315,7 @@ export class DomAdapter implements NavigationAdapter {
     return scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
   }
   private scrollConversation(root: HTMLElement, requested: number, reportJump = false): void {
-    const top = Math.max(0, Math.min(requested, root.scrollHeight - root.clientHeight));
+    const top = clampScrollTop(root, requested);
     if (!root.isConnected) return;
     const delta = top - root.scrollTop;
     if (reportJump) this.reportMotion?.('jump', delta <= -1 ? 'older' : delta >= 1 ? 'newer' : null);
@@ -330,6 +331,21 @@ export class DomAdapter implements NavigationAdapter {
     if (scroller === document.scrollingElement) return { top: 0, bottom: innerHeight };
     const top = scroller.getBoundingClientRect().top + scroller.clientTop;
     return { top: Math.max(0, top), bottom: Math.min(innerHeight, top + scroller.clientHeight) };
+  }
+  private promptPlacement(root: HTMLElement, node: HTMLElement) {
+    const viewport = this.viewport(root), rect = node.getBoundingClientRect();
+    const padding = getComputedStyle(root).scrollPaddingTop;
+    const amount = Number.parseFloat(padding) || 0;
+    const paddedTop = viewport.top + (padding.endsWith('%') ? root.clientHeight * amount / 100 : amount);
+    let visibleTop = viewport.top;
+    const header = document.querySelector<HTMLElement>('#page-header, [data-testid="conversation-header"]');
+    if (header && !header.contains(node) && /^(fixed|sticky)$/.test(getComputedStyle(header).position)) {
+      const cover = header.getBoundingClientRect();
+      if (cover.left < rect.right && cover.right > rect.left && cover.top <= paddedTop + 2 && cover.bottom < viewport.bottom)
+        visibleTop = Math.max(visibleTop, cover.bottom);
+    }
+    const top = Math.max(visibleTop, paddedTop);
+    return { rect, visibleTop, visibleBottom: viewport.bottom, requested: clampScrollTop(root, root.scrollTop + rect.top - top) };
   }
   async capture(signal?: AbortSignal): Promise<Position | null> {
     const candidates = [...this.nodes].filter(([id, node]) => !id.startsWith('transient-') && node.isConnected && node.getBoundingClientRect().bottom > Math.max(0, this.top(node)) && node.getBoundingClientRect().top < Math.min(innerHeight, this.scroller(node).getBoundingClientRect().bottom));
@@ -369,11 +385,11 @@ export class DomAdapter implements NavigationAdapter {
       !readTurns().some(stillMatches)) return false;
     let lastWrite = -Infinity, writes = 0;
     const place = (current: HTMLElement): void => {
-      const root = this.scroller(current), viewport = this.viewport(root);
+      const root = this.scroller(current);
       this.observe?.('plugin-locate', id);
       // Align the actual bubble in its conversation viewport. A shared turn
       // wrapper can include part of the answer or unrelated scroll ancestors.
-      this.scrollConversation(root, root.scrollTop + current.getBoundingClientRect().top - viewport.top, true);
+      this.scrollConversation(root, this.promptPlacement(root, current).requested, true);
       lastWrite = performance.now(); writes++;
     };
     place(node);
@@ -394,20 +410,19 @@ export class DomAdapter implements NavigationAdapter {
         stableSince = layoutSince = now; signature = ''; previousNode = previousRoot = undefined;
         continue;
       }
-      const root = this.scroller(node), viewport = this.viewport(root), rect = node.getBoundingClientRect();
+      const root = this.scroller(node), { rect, visibleTop, visibleBottom, requested } = this.promptPlacement(root, node);
       const next = [root.scrollHeight, root.clientHeight, root.clientWidth,
-        Math.round(rect.top), Math.round(rect.height)].join(':');
+        Math.round(rect.top), Math.round(rect.height), Math.round(visibleTop)].join(':');
       if (node !== previousNode || root !== previousRoot || next !== signature) {
         stableSince = layoutSince = now; signature = next; previousNode = node; previousRoot = root;
       }
-      const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 2;
-      const aligned = rect.width > 0 && rect.height > 0 && rect.top >= viewport.top - 2 &&
-        (rect.top <= viewport.top + Math.min(160, root.clientHeight / 4) || atBottom && rect.top < viewport.bottom);
+      const aligned = rect.width > 0 && rect.height > 0 && rect.top >= visibleTop - 3 &&
+        rect.top < visibleBottom - 3 && Math.abs(requested - root.scrollTop) <= 3;
       if (!aligned) {
         stableSince = now;
         // Let the website finish its own height compensation before issuing
         // another alignment. Recompute from the live node, never cached pixels.
-        if (writes < 2 && now - layoutSince >= 240 && now - lastWrite >= 320) place(node);
+        if (writes < 4 && now - layoutSince >= 240 && now - lastWrite >= 320) place(node);
       } else if (now - stableSince >= 1000) { placed = true; break; }
     } while (performance.now() - settleStarted < 6000);
     if (!node || signal.aborted || epoch !== this.store.epoch ||

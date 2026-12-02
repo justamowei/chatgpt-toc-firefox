@@ -8,6 +8,7 @@ import { conversationContext, PersistentIndex, runtimeIndexBackend } from './per
 import { NATIVE_MOUNT_WAIT, nativeArrival, nativeMessageId, textVersion, validNativeJump, type NativeJump } from './native-navigation';
 type Instance = { show(): void; dispose(): void };
 const world = globalThis as typeof globalThis & { __chatgptToc?: Instance };
+const RAIL_LIMIT = 20;
 if (window === window.top && !browser.extension.inIncognitoContext && supported(location.href)) {
   if (world.__chatgptToc) world.__chatgptToc.show();
   else world.__chatgptToc = start();
@@ -18,6 +19,7 @@ function start(): Instance {
   let locatedPrompt: string | null = null, clearing = false;
   let currentPrompt: string | undefined, listGeneration = 0, listQuery = '';
   let renderedEntries: typeof store.entries = [], renderedQuarantine: typeof store.quarantine = [];
+  let railEntries: typeof store.entries = [], renderedRail: typeof store.entries = [], railStart = 0;
   const listButtons = new Map<string, HTMLButtonElement>(), railButtons = new Map<string, HTMLButtonElement>();
   let currentLocatable = new Set<string>();
   let listBuilt = false, listFrame: number | undefined, currentFrame: number | undefined;
@@ -51,7 +53,9 @@ function start(): Instance {
   panel.id = 'toc-panel'; panel.setAttribute('aria-label', '對話目錄'); rail.setAttribute('aria-label', '提問快速導航');
   const toggle = button('目錄', () => setExpanded(!expanded), 'toggle'); toggle.setAttribute('aria-controls', panel.id);
   const railProgress = make('span', 'nav-progress'); railProgress.setAttribute('role', 'status');
-  const markers = make('div', 'markers'); rail.append(toggle, railProgress, markers);
+  const markers = make('div', 'markers'), markTrack = make('div', 'mark-track'), markList = make('div', 'mark-list');
+  const markCursor = make('span', 'mark-cursor'); markCursor.hidden = true; markCursor.setAttribute('aria-hidden', 'true');
+  markTrack.append(markList, markCursor); markers.append(markTrack); rail.append(toggle, railProgress, markers);
   const header = make('header'), title = make('h2', '', '對話目錄'), close = button('×', () => setExpanded(false), 'close'); close.setAttribute('aria-label', '收合目錄');
   header.append(title, close);
   const searchWrap = make('div', 'search'), label = make('label', '', '搜尋已收錄提問'), input = make('input');
@@ -107,12 +111,16 @@ function start(): Instance {
   }
   function showNavigation(state: NavState, message = labels[state], indicator = ''): void {
     host.dataset.navigation = state; showProgress(message, indicator);
+    if (state === 'loading' && collecting) markers.dataset.direction = 'older';
+    else delete markers.dataset.direction;
     stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
     stop.textContent = '停止';
   }
   const directionLabel = { older: { arrow: '↑', word: '往上' }, newer: { arrow: '↓', word: '往下' } };
   function showMotion(phase: 'jump' | 'search', direction: Direction | null): void {
     if (!alive || navigator.state !== 'loading' || collecting) return;
+    if (direction) markers.dataset.direction = direction;
+    else delete markers.dataset.direction;
     const motion = direction && directionLabel[direction];
     if (phase === 'search' && motion) {
       showProgress(`${motion.arrow} 正在${motion.word}搜尋${direction === 'older' ? '較早' : '較新'}的訊息…`, `${motion.arrow} 搜尋`);
@@ -161,7 +169,7 @@ function start(): Instance {
     if (persist) void browser.runtime.sendMessage({ kind: 'settings:set', expanded }).catch(() => {});
   }
   function updateCurrent(): void {
-    if (!alive || navigationPending) return;
+    if (!alive) return;
     const prompt = locatedPrompt && store.mounted.has(locatedPrompt) && adapter.mounted(locatedPrompt)
       ? locatedPrompt : adapter.nearestVisiblePrompt();
     if (currentPrompt !== prompt) {
@@ -171,6 +179,32 @@ function start(): Instance {
       }
       currentPrompt = prompt;
     }
+    renderRail(prompt);
+  }
+  function renderRail(prompt: string | undefined): void {
+    const index = railEntries.findIndex(entry => entry.id === prompt);
+    const maxStart = Math.max(0, railEntries.length - RAIL_LIMIT);
+    if (index !== -1 && (index < railStart || index >= railStart + RAIL_LIMIT))
+      railStart = Math.max(0, index - Math.floor(RAIL_LIMIT / 2));
+    railStart = Math.min(railStart, maxStart);
+    const visible = railEntries.slice(railStart, railStart + RAIL_LIMIT);
+    if (visible.length !== renderedRail.length || visible.some((entry, i) => entry !== renderedRail[i])) {
+      const focused = shadow.activeElement instanceof HTMLButtonElement &&
+        markList.contains(shadow.activeElement) ? shadow.activeElement.dataset.entryId : undefined;
+      renderedRail = visible; railButtons.clear();
+      const buttons = visible.map(entry => {
+        const mark = button('', () => { void navigate(entry.id); }, 'mark', false);
+        mark.dataset.entryId = entry.id; mark.title = entry.text.slice(0, 180);
+        mark.setAttribute('aria-label', `定位：${mark.title}`);
+        mark.setAttribute('aria-current', String(entry.id === prompt)); railButtons.set(entry.id, mark);
+        return mark;
+      });
+      markList.replaceChildren(...buttons);
+      if (focused) (railButtons.get(focused) ?? toggle).focus({ preventScroll: true });
+    }
+    const active = prompt && railButtons.get(prompt);
+    if (active) markCursor.style.transform = `translateY(${active.offsetTop}px)`;
+    markCursor.hidden = !active;
   }
   function render(): void {
     if (!alive) return;
@@ -232,21 +266,12 @@ function start(): Instance {
         const disabled = !selectable(entry.id, entry.stable); if (row.disabled !== disabled) row.disabled = disabled;
       } }
     }
-    const key = JSON.stringify([store.cacheRevision, [...store.mounted]]);
+    const key = JSON.stringify([store.cacheRevision, [...currentLocatable]]);
     if (key !== railKey) {
-      railKey = key; markers.replaceChildren(); railButtons.clear();
-      // The rail is a direct shortcut to live prompts, never a sample of
-      // retained history. The expanded text list still contains the full cache.
-      const liveEntries = new Map(store.entries.map(entry => [entry.id, entry]));
-      const railEntries = [...store.mounted].flatMap(id => {
-        const entry = liveEntries.get(id);
-        return entry?.stable && currentLocatable.has(id) ? [entry] : [];
-      });
-      for (const entry of railEntries) {
-        const mark = button('', () => { void navigate(entry.id); }, 'mark', false); mark.dataset.entryId = entry.id;
-        mark.title = entry.text.slice(0, 180); mark.setAttribute('aria-label', `定位：${entry.text.slice(0, 180)}`); mark.disabled = !selectable(entry.id, entry.stable);
-        mark.setAttribute('aria-current', String(entry.id === currentPrompt)); railButtons.set(entry.id, mark); markers.append(mark);
-      }
+      railKey = key;
+      const first = renderedRail[0]?.id;
+      railEntries = store.entries.filter(entry => entry.stable && store.mounted.has(entry.id) && currentLocatable.has(entry.id));
+      railStart = Math.max(0, railEntries.findIndex(entry => entry.id === first));
     }
     updateCurrent();
   }
@@ -289,8 +314,10 @@ function start(): Instance {
       const waiting = adapter.headQuietMs > 0;
       stop.textContent = waiting ? '結束等待' : '停止';
       if (waiting) {
+        delete markers.dataset.direction;
         showProgress(`已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`, '等待補載');
       } else {
+        markers.dataset.direction = 'older';
         showProgress(`↑ 正在往上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`, '↑ 收集');
       }
     }
@@ -324,6 +351,7 @@ function start(): Instance {
     const motion = direction && directionLabel[direction];
     showNavigation('loading', motion ? `${motion.arrow} 正在用 ChatGPT 原生定位${motion.word}跳轉…` : '正在用 ChatGPT 原生定位跳到指定提問…',
       motion ? `${motion.arrow} 直跳` : '直接跳轉');
+    if (direction) markers.dataset.direction = direction;
     let requested = false, opening = false;
     try {
       await persistence.flush();
