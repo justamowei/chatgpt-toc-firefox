@@ -1,10 +1,12 @@
 import { normalizeSettings, validMessage, validSettings, type Settings } from './core';
 import { HOSTS, supported } from './config';
 import { CacheBroker, conversationContext } from './persistence';
+import { NATIVE_JUMP_TTL, validNativeJump, validNativeMessage } from './native-navigation';
 const cache = new CacheBroker(browser.storage.local);
 const MIGRATION_KEY = 'toc-v033-settings-migrated';
 let settingsQueue: Promise<unknown> = Promise.resolve();
 let registrationQueue: Promise<unknown> = Promise.resolve();
+let nativeQueue: Promise<unknown> = Promise.resolve();
 const ports = new Set<browser.runtime.Port>();
 async function readSettings(): Promise<Settings> {
   const result = await browser.storage.local.get(['settings', MIGRATION_KEY]);
@@ -66,7 +68,43 @@ browser.action.onClicked.addListener(async tab => {
     await browser.action.setBadgeText({ tabId: tab.id, text: '' });
   } catch { await browser.action.setBadgeText({ tabId: tab.id, text: '!'}); }
 });
+function nativeKey(tabId: number): string { return `toc-native-jump:${tabId}`; }
+browser.tabs.onRemoved?.addListener(tabId => { void browser.storage.session.remove(nativeKey(tabId)).catch(() => {}); });
 browser.runtime.onMessage.addListener((message: unknown, sender) => {
+  if (validNativeMessage(message)) {
+    const tabId = sender.tab?.id;
+    if (!contentSender(sender) || tabId === undefined) return undefined;
+    const context = message.kind === 'native:prepare' ? message.jump.context : message.context;
+    if (conversationContext(context) !== context || new URL(sender.url!).origin !== new URL(context).origin) return undefined;
+    const task = nativeQueue.then(async () => {
+      const tab = await browser.tabs.get(tabId);
+      if (tab.incognito || !supported(tab.url) || conversationContext(tab.url!) !== context) return undefined;
+      const key = nativeKey(tabId);
+      if (message.kind === 'native:prepare') {
+        // A manually activated page will not receive an automatic content
+        // script after a full navigation when automatic activation is off.
+        if (!(await settings()).auto) return false;
+        await browser.storage.session.set({ [key]: { jump: message.jump, expires: Date.now() + NATIVE_JUMP_TTL } });
+        return true;
+      }
+      const stored = (await browser.storage.session.get(key))[key];
+      if (!stored) return undefined;
+      if (!validNativeJump(stored.jump) || stored.expires <= Date.now()) {
+        await browser.storage.session.remove(key);
+        return undefined;
+      }
+      if (stored.jump.context !== context) return undefined;
+      if (message.kind === 'native:discard') {
+        if (stored.jump.requestId === message.requestId) await browser.storage.session.remove(key);
+        return undefined;
+      }
+      if (stored.jump.messageId !== message.messageId) return undefined;
+      await browser.storage.session.remove(key);
+      return stored.jump;
+    });
+    nativeQueue = task.catch(() => {});
+    return task;
+  }
   if (!validMessage(message)) return undefined;
   const page = contentSender(sender), options = optionsSender(sender);
   if (!page && !options) return undefined;

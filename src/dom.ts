@@ -3,6 +3,7 @@ import { FIXTURE } from './config';
 import { readTurns } from './turns';
 import { estimateRankTop, HeightLedger } from './geometry';
 import { CollectionBoundaryWitness, type BoundaryStatus } from './collection-policy';
+import { textVersion } from './native-navigation';
 type Direction = 'older' | 'newer';
 type MountedWindow = { node: HTMLElement; ids: string[] }[];
 type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
@@ -325,10 +326,6 @@ export class DomAdapter implements NavigationAdapter {
     const top = scroller.getBoundingClientRect().top + scroller.clientTop;
     return { top: Math.max(0, top), bottom: Math.min(innerHeight, top + scroller.clientHeight) };
   }
-  private async version(text: string): Promise<string> {
-    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-    return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-  }
   async capture(signal?: AbortSignal): Promise<Position | null> {
     const candidates = [...this.nodes].filter(([id, node]) => !id.startsWith('transient-') && node.isConnected && node.getBoundingClientRect().bottom > Math.max(0, this.top(node)) && node.getBoundingClientRect().top < Math.min(innerHeight, this.scroller(node).getBoundingClientRect().bottom));
     candidates.sort((a, b) => Math.abs(a[1].getBoundingClientRect().top) - Math.abs(b[1].getBoundingClientRect().top));
@@ -340,7 +337,7 @@ export class DomAdapter implements NavigationAdapter {
     if (!turn) return null;
     const anchorId = turns.slice(0, index + 1).reverse().find(e => e.role === 'user' && e.stableId && this.canLocate(e.stableId))?.stableId ?? undefined;
     const context = location.origin + location.pathname, epoch = this.store.epoch;
-    const position = { id: candidate[0], offset: candidate[1].getBoundingClientRect().top, role: turn.role, version: await this.version(turn.text), anchorId };
+    const position = { id: candidate[0], offset: candidate[1].getBoundingClientRect().top, role: turn.role, version: await textVersion(turn.text), anchorId };
     if (signal?.aborted || context !== location.origin + location.pathname || epoch !== this.store.epoch || !candidate[1].isConnected ||
       !readTurns().some(e => e.stableId === position.id && e.node === candidate[1] && e.role === turn.role && e.text === turn.text)) return null;
     this.returnWitness = position;
@@ -362,7 +359,7 @@ export class DomAdapter implements NavigationAdapter {
     const witness = this.returnWitness?.id === id ? this.returnWitness : null;
     if (!expected && !witness) return false;
     const context = location.origin + location.pathname, epoch = this.store.epoch;
-    if (witness && (witness.role !== turn.role || witness.version !== await this.version(turn.text))) return false;
+    if (witness && (witness.role !== turn.role || witness.version !== await textVersion(turn.text))) return false;
     if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname || !this.mounted(id) ||
       !readTurns().some(stillMatches)) return false;
     let lastWrite = -Infinity, writes = 0;
@@ -431,7 +428,7 @@ export class DomAdapter implements NavigationAdapter {
     let node = this.nodes.get(position.id);
     if (!node?.isConnected) return false;
     const turn = readTurns().find(t => t.node === node && t.stableId === position.id);
-    if (!turn || (position.role && position.role !== turn.role) || (position.version && position.version !== await this.version(turn.text))) return false;
+    if (!turn || (position.role && position.role !== turn.role) || (position.version && position.version !== await textVersion(turn.text))) return false;
     let writes = 0, lastWrite = -Infinity;
     const adjust = (current: HTMLElement): void => {
       const root = this.scroller(current);
@@ -474,6 +471,13 @@ export class DomAdapter implements NavigationAdapter {
     const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
     const offset = this.store.seekOffset(targetId, [anchor]);
     return offset === null ? null : Math.abs(offset);
+  }
+  prefersNativeJump(id: string): boolean {
+    if (this.mounted(id)) return false;
+    const root = this.scroller(this.nodes.values().next().value), distance = this.distanceTo(id);
+    if (distance === null ? this.store.entries.length < 8 || root.scrollHeight < root.clientHeight * 8 : distance < 8) return false;
+    return this.messageAnchor(root, id, this.frontier(root)) === null && !this.mountedGap(root, id) &&
+      this.measuredJump(root, id, this.direction(id)) === null;
   }
   private directionHint(id: string): Direction | null {
     const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
@@ -789,6 +793,7 @@ export class DomAdapter implements NavigationAdapter {
     }
   }
   clearHighlight(): void { this.highlightCleanup?.(); }
+  setReturnWitness(position: Position | null): void { this.returnWitness = position; }
   clearReturnWitness(): void { this.returnWitness = null; }
   dispose(): void { this.clearHighlight(); this.clearReturnWitness(); this.nodes.clear(); this.geometry.reset(); this.adjacent.clear(); this.collection = null; }
 }

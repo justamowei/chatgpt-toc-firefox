@@ -1,7 +1,7 @@
 {
   "name": "chatgpt-toc-firefox",
   "version": "0.3.9",
-  "tocRevision": "2026-12-02-v039-r1",
+  "tocRevision": "2026-12-03-v039-r2",
   "private": true,
   "type": "module",
   "scripts": {

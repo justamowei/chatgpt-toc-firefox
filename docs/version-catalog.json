@@ -358,7 +358,7 @@
   },
   "workingCandidate": {
     "version": "0.3.9",
-    "revision": "2026-12-02-v039-r1",
+    "revision": "2026-12-03-v039-r2",
     "branch": "fix/direct-navigation-v039",
     "status": "test-candidate",
     "liveStatus": "PENDING",
