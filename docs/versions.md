@@ -2,16 +2,24 @@
 
 `main` 是目前開發線。下列標籤對應可重建的原始碼提交。[導航驗證紀錄](prompt-group-navigation.md)
 
-## 近期版本與修訂
+## 近期版本
 
 | 標籤 | 建置識別 | 來源 commit |
 | --- | --- | --- |
-| v0.3.9、v0.3.9-r4 | `2026-12-03-v039-r4` | `5042cbe` |
-| v0.3.9-r3 | `2026-12-03-v039-r3` | `febe4a6` |
-| v0.3.9-r2 | `2026-12-03-v039-r2` | `25b8fd4` |
-| v0.3.9-r1 | `2026-12-02-v039-r1` | `ad6c026` |
+| v0.3.9 | `2026-12-03-v039-r4` | `5042cbe` |
 | v0.3.8 | `2026-12-02-v038-r14` | `eabb581` |
 | v0.3.7 | `2026-11-18-v037-r9` | `caad473` |
+
+## 0.3.9 修訂紀錄
+
+各修訂以建置識別和 GitHub commit 記錄。
+
+| 修訂 | 建置識別 | GitHub commit |
+| --- | --- | --- |
+| r4 | `2026-12-03-v039-r4` | [5042cbe](https://github.com/justamowei/chatgpt-toc-firefox/commit/5042cbe82d8047447a561710e761f58dd176ef80) |
+| r3 | `2026-12-03-v039-r3` | [febe4a6](https://github.com/justamowei/chatgpt-toc-firefox/commit/febe4a63802d09baf996f9dec841acbd6a16ffad) |
+| r2 | `2026-12-03-v039-r2` | [25b8fd4](https://github.com/justamowei/chatgpt-toc-firefox/commit/25b8fd4029407d45859400b4a23c14bea6a23d99) |
+| r1 | `2026-12-02-v039-r1` | [ad6c026](https://github.com/justamowei/chatgpt-toc-firefox/commit/ad6c026b64b46254a5fc35e5fde73420d2525569) |
 
 ## 歷史交付
 
