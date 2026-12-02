@@ -4,7 +4,8 @@ import { readTurns } from './turns';
 import { estimateRankTop, HeightLedger } from './geometry';
 import { CollectionBoundaryWitness, type BoundaryStatus } from './collection-policy';
 import { textVersion } from './native-navigation';
-type Direction = 'older' | 'newer';
+export type Direction = 'older' | 'newer';
+type ReportMotion = (phase: 'jump' | 'search', direction: Direction | null) => void;
 type MountedWindow = { node: HTMLElement; ids: string[] }[];
 type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
 type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[] };
@@ -43,7 +44,8 @@ export class DomAdapter implements NavigationAdapter {
   private lastAttempt: Attempt | null = null;
   private lastGap: { root: HTMLElement; older: string; newer: string; top: number } | null = null;
   lastLoadReport: LoadReport = { phase: 'scan', added: 0, steps: 0 };
-  constructor(private store: IndexStore, private refresh: (direction?: Direction) => void, private observe?: (kind: string, id?: string) => void) {}
+  constructor(private store: IndexStore, private refresh: (direction?: Direction) => void,
+    private observe?: (kind: string, id?: string) => void, private reportMotion?: ReportMotion) {}
   read(): Snapshot {
     const context = location.origin + location.pathname;
     // A fresh chat receives /c/id after its first prompt; those same nodes are
@@ -311,9 +313,12 @@ export class DomAdapter implements NavigationAdapter {
     const scroller = this.scroller(node);
     return scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
   }
-  private scrollConversation(root: HTMLElement, requested: number): void {
+  private scrollConversation(root: HTMLElement, requested: number, reportJump = false): void {
     const top = Math.max(0, Math.min(requested, root.scrollHeight - root.clientHeight));
-    if (!root.isConnected || Math.abs(root.scrollTop - top) < 1) return;
+    if (!root.isConnected) return;
+    const delta = top - root.scrollTop;
+    if (reportJump) this.reportMotion?.('jump', delta <= -1 ? 'older' : delta >= 1 ? 'newer' : null);
+    if (Math.abs(delta) < 1) return;
     // ChatGPT can keep following the bottom after a programmatic scroll. The
     // upward wheel hint lets its conversation listener leave that mode first.
     if (top < root.scrollTop && root.scrollHeight - root.clientHeight - root.scrollTop <= 2) {
@@ -368,7 +373,7 @@ export class DomAdapter implements NavigationAdapter {
       this.observe?.('plugin-locate', id);
       // Align the actual bubble in its conversation viewport. A shared turn
       // wrapper can include part of the answer or unrelated scroll ancestors.
-      this.scrollConversation(root, root.scrollTop + current.getBoundingClientRect().top - viewport.top);
+      this.scrollConversation(root, root.scrollTop + current.getBoundingClientRect().top - viewport.top, true);
       lastWrite = performance.now(); writes++;
     };
     place(node);
@@ -660,6 +665,8 @@ export class DomAdapter implements NavigationAdapter {
     const gap = targetId === null ? null : this.mountedGap(root, targetId);
     const previousGap = this.lastGap;
     const jump = this.planJump(root, targetId, window, direction, !!gap);
+    const gapJump = gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
+      gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2);
     const phase: LoadReport['phase'] = jump !== null ? 'jump' : targetId === null && this.collection ? 'head' : 'scan';
     this.lastLoadReport = { phase, added: this.lastLoadReport.added, steps: this.lastLoadReport.steps + 1 };
     this.loadDirection = direction; this.loadSignal = signal;
@@ -699,19 +706,21 @@ export class DomAdapter implements NavigationAdapter {
         if (jump.method === 'message-anchor') this.triedMessageAnchor = true;
         this.observe?.('plugin-' + jump.method, targetId ?? undefined);
         attempt.requested = jump.top;
-        this.scrollConversation(root, jump.top);
-      } else if (gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
-        gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2)) {
+        this.scrollConversation(root, jump.top, true);
+      } else if (gapJump) {
         this.lastGap = gap;
         this.observe?.('plugin-gap', targetId ?? undefined);
         attempt.requested = gap.top;
-        this.scrollConversation(root, gap.top);
-      } else if (!gap && movesTowardTarget && edge?.node.isConnected && !signal.aborted && (!collection?.anchor || collection.anchor.root !== root || collection.anchor.signature !== beforeSignature)) {
-        this.observe?.('plugin-load-' + direction, edge.ids[0]);
-        const delta = direction === 'older' ? edgeRect.top - startViewport.top : edgeRect.bottom - startViewport.bottom;
-        attempt.requested = root.scrollTop + delta;
-        this.scrollConversation(root, attempt.requested);
-        if (collection) collection.anchor = { root, signature: beforeSignature };
+        this.scrollConversation(root, gap.top, true);
+      } else {
+        this.reportMotion?.('search', direction);
+        if (!gap && movesTowardTarget && edge?.node.isConnected && !signal.aborted && (!collection?.anchor || collection.anchor.root !== root || collection.anchor.signature !== beforeSignature)) {
+          this.observe?.('plugin-load-' + direction, edge.ids[0]);
+          const delta = direction === 'older' ? edgeRect.top - startViewport.top : edgeRect.bottom - startViewport.bottom;
+          attempt.requested = root.scrollTop + delta;
+          this.scrollConversation(root, attempt.requested);
+          if (collection) collection.anchor = { root, signature: beforeSignature };
+        }
       }
       return await new Promise<boolean>(resolve => {
         const started = performance.now();

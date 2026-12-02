@@ -1,6 +1,6 @@
 import { PageObservation } from './observation';
 import { DEFAULT_SETTINGS, IndexStore, Navigator, normalize, validSettings, type NavState, type Position } from './core';
-import { DomAdapter } from './dom';
+import { DomAdapter, type Direction } from './dom';
 import { supported, BUILD_REVISION } from './config';
 import { styles } from './styles';
 import { cancelsNavigation } from './interaction';
@@ -50,7 +50,8 @@ function start(): Instance {
   const shell = make('div', 'shell'), panel = make('section', 'panel'), rail = make('nav', 'rail');
   panel.id = 'toc-panel'; panel.setAttribute('aria-label', '對話目錄'); rail.setAttribute('aria-label', '提問快速導航');
   const toggle = button('目錄', () => setExpanded(!expanded), 'toggle'); toggle.setAttribute('aria-controls', panel.id);
-  const markers = make('div', 'markers'); rail.append(toggle, markers);
+  const railProgress = make('span', 'nav-progress'); railProgress.setAttribute('role', 'status');
+  const markers = make('div', 'markers'); rail.append(toggle, railProgress, markers);
   const header = make('header'), title = make('h2', '', '對話目錄'), close = button('×', () => setExpanded(false), 'close'); close.setAttribute('aria-label', '收合目錄');
   header.append(title, close);
   const searchWrap = make('div', 'search'), label = make('label', '', '搜尋已收錄提問'), input = make('input');
@@ -98,15 +99,33 @@ function start(): Instance {
   footer.append(earlier, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
   const hint = make('div', 'hint', 'Shift＋O 開啟 · Esc 收合');
   panel.append(header, searchWrap, scope, list, status, footer, diagnosis, copyDiagnosis, hint); shell.append(panel, rail); shadow.append(shell); document.documentElement.append(host);
-  const adapter = new DomAdapter(store, refresh, (kind, id) => observation.note(kind, id));
+  const adapter = new DomAdapter(store, refresh, (kind, id) => observation.note(kind, id), showMotion);
   const labels: Record<NavState, string> = { idle: '請選取已收錄的提問。', loading: '正在尋找訊息…', located: '已定位並高亮正確訊息。', cancelled: '已停止導航。', 'timed-out': '已達載入上限；可稍後重試。', unsupported: '目前頁面無法完成導航，請更新導航器。', 'not-found': '尚未找到這則訊息，可繼續載入。' };
-  function showNavigation(state: NavState, message = labels[state]): void {
-    host.dataset.navigation = state; status.textContent = message; stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
+  function showProgress(message: string, indicator: string): void {
+    if (status.textContent !== message) status.textContent = message;
+    if (railProgress.textContent !== indicator) railProgress.textContent = indicator;
+  }
+  function showNavigation(state: NavState, message = labels[state], indicator = ''): void {
+    host.dataset.navigation = state; showProgress(message, indicator);
+    stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
     stop.textContent = '停止';
+  }
+  const directionLabel = { older: { arrow: '↑', word: '往上' }, newer: { arrow: '↓', word: '往下' } };
+  function showMotion(phase: 'jump' | 'search', direction: Direction | null): void {
+    if (!alive || navigator.state !== 'loading' || collecting) return;
+    const motion = direction && directionLabel[direction];
+    if (phase === 'search' && motion) {
+      showProgress(`${motion.arrow} 正在${motion.word}搜尋${direction === 'older' ? '較早' : '較新'}的訊息…`, `${motion.arrow} 搜尋`);
+    } else if (motion) {
+      showProgress(`${motion.arrow} 正在${motion.word}跳轉並核對位置…`, `${motion.arrow} 跳轉`);
+    } else {
+      showProgress('正在核對目標位置…', '核對位置');
+    }
   }
   const navigator = new Navigator(adapter, state => {
     if (!alive) return;
-    showNavigation(state);
+    if (state === 'loading' && collecting) showNavigation(state, '↑ 正在往上收集…', '↑ 收集');
+    else showNavigation(state);
     if (navigator.lastStopReason === 'unstable') status.textContent = '已找到這則訊息，但頁面捲動位置未穩定。';
     if (state === 'idle' && navigator.lastStopReason === 'wait-limit') status.textContent =
       `已等待 ${collectionSettings.collectionWaitMinutes} 分鐘，暫無較早提問。本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則，完整歷史尚未核對。`;
@@ -266,13 +285,14 @@ function start(): Instance {
       cancel(); status.textContent = '已達本機保留上限，收集已停止；已收錄資料仍可搜尋。';
     }
     host.setAttribute('data-theme', document.documentElement.classList.contains('dark') ? 'dark' : document.documentElement.classList.contains('light') ? 'light' : 'system');
-    if (navigator.state === 'loading') {
-      stop.textContent = collecting && adapter.headQuietMs > 0 ? '結束等待' : '停止';
-      status.textContent = collecting
-        ? adapter.headQuietMs > 0
-          ? `已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`
-          : `正在向上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`
-        : adapter.lastLoadReport.phase === 'jump' ? '正在前往目標附近，等待訊息掛載…' : '正在尋找目標附近的訊息…';
+    if (navigator.state === 'loading' && collecting) {
+      const waiting = adapter.headQuietMs > 0;
+      stop.textContent = waiting ? '結束等待' : '停止';
+      if (waiting) {
+        showProgress(`已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`, '等待補載');
+      } else {
+        showProgress(`↑ 正在往上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`, '↑ 收集');
+      }
     }
   }
   function refresh(direction?: 'older' | 'newer'): void {
@@ -299,7 +319,11 @@ function start(): Instance {
   }
   async function openNativeJump(jump: NativeJump, signal: AbortSignal): Promise<boolean> {
     waitingForNative = true; nativeResult = 'opening';
-    showNavigation('loading', '正在用 ChatGPT 原生定位重新開啟對話…');
+    const anchor = adapter.nearestVisiblePrompt();
+    const direction = anchor ? store.seekDirection(jump.id, [anchor]) : null;
+    const motion = direction && directionLabel[direction];
+    showNavigation('loading', motion ? `${motion.arrow} 正在用 ChatGPT 原生定位${motion.word}跳轉…` : '正在用 ChatGPT 原生定位跳到指定提問…',
+      motion ? `${motion.arrow} 直跳` : '直接跳轉');
     let requested = false, opening = false;
     try {
       await persistence.flush();
@@ -334,7 +358,7 @@ function start(): Instance {
     cancel(); const token = ++navigationToken, epoch = store.epoch;
     operation = new AbortController(); navigationPending = true; waitingForNative = true; nativeResult = 'verifying';
     const signal = operation.signal;
-    showNavigation('loading', '正在核對 ChatGPT 跳轉後的訊息…');
+    showNavigation('loading', '正在核對 ChatGPT 跳轉後的訊息…', '核對訊息');
     if (uiRevision === startUi) { uiRevision++; setExpanded(jump.expanded, false, false); }
     returnPosition = jump.position; returnEpoch = epoch; adapter.setReturnWitness(jump.position);
     render();

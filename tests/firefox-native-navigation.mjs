@@ -53,11 +53,14 @@ const state = () => js(`
   const root = document.getElementById('chatgpt-toc-root');
   if (!root) return null;
   const shadow = root.shadowRoot;
+  const indicator = shadow.querySelector('.nav-progress');
   return {
     navigation: root.dataset.navigation,
     restored: root.dataset.restored,
     highlight: document.querySelector('[data-chatgpt-toc-highlight]')?.getAttribute('data-chatgpt-toc-highlight'),
     status: shadow.querySelector('#toc-status').textContent,
+    progress: indicator.textContent,
+    progressVisible: indicator.getClientRects().length > 0,
     count: shadow.querySelectorAll('#toc-list [data-entry-id]').length,
     request: new URL(performance.getEntriesByType('navigation')[0].name).searchParams.get('messageId'),
     urlHasMessageId: new URL(location.href).searchParams.has('messageId'),
@@ -94,11 +97,23 @@ try {
   const landed = await state();
   assert.equal(landed.request, messageIds[3]);
   assert.equal(landed.urlHasMessageId, false);
+  assert.equal(landed.progress, '');
   assert.equal((await diagnostic()).native, 'located');
   await click('#toc-back');
   await wait(async () => (await state())?.restored === 'true', 'return position survives reload');
   assert.equal((await state()).top, 83000);
+  await navigate(3);
+  await wait(async () => (await state())?.highlight === rowId(3), 'earlier prompt verified again');
+  await click('.toggle');
+  await click(`.mark[data-entry-id="${rowId(83)}"]`);
+  await wait(async () => {
+    const current = await state();
+    return current?.progress === '↓ 跳轉' && current.progressVisible;
+  }, 'downward mounted jump is visible in the collapsed rail');
+  await wait(async () => (await state())?.highlight === rowId(83), 'mounted tail prompt verified');
+  assert.equal((await state()).progressVisible, false);
   console.log('PASS: distant native link survives URL cleanup, verifies the prompt and preserves return position');
+  console.log('PASS: collapsing keeps the direction visible until the mounted jump finishes');
 
   await open('draft');
   await navigate(3);
@@ -109,6 +124,10 @@ try {
 
   await open('ignored');
   await navigate(3);
+  await wait(async () => {
+    const current = await state();
+    return current?.progress === '核對訊息' && !current.progressVisible && current.status.includes('核對 ChatGPT');
+  }, 'native verification appears in the expanded panel');
   await wait(async () => (await state())?.highlight === rowId(3), 'local fallback after native miss', 18000);
   assert.equal((await state()).request, messageIds[3]);
   assert.equal((await diagnostic()).native, 'fallback');

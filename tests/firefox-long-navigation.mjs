@@ -106,9 +106,10 @@ async function open(suffix) {
   await wait(() => state(), 'extension panel');
   await js("const toggle = document.getElementById('chatgpt-toc-root').shadowRoot.querySelector('.toggle'); if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();");
 }
-async function locate(id) {
+async function locate(id, progress) {
   const started = Date.now();
   await click(`#toc-list [data-entry-id="${id}"]`);
+  if (progress) await wait(async () => progress.test((await state()).status), 'visible navigation progress');
   await wait(async () => ['located', 'timed-out', 'not-found', 'unsupported'].includes((await state())?.nav), 'navigation result', 65000);
   return { elapsedMs: Date.now() - started, ...(await state()) };
 }
@@ -126,6 +127,7 @@ try {
   await wait(async () => (await state()).ids.length === 2, 'cold directory');
   const started = Date.now();
   await click('#toc-earlier');
+  if (!baseline) await wait(async () => /^↑ 正在往上收集/.test((await state()).status), 'upward collection progress');
   await wait(async () => { const s = await state(); return s.nav === 'loading' && s.ids.length === count && s.top === 0; }, 'all prompts collected', 65000);
   const collected = await state();
   assert.deepEqual(collected.ids, expected);
@@ -155,7 +157,7 @@ try {
     await js('window.testTail(0, false);');
     await wait(async () => (await state()).top === 83000, 'tail after restoring the original layout');
     const previousScrolls = await js('return window.scrollTrace().length;');
-    const edgeOnly = await locate('prompt-60');
+    const edgeOnly = await locate('prompt-60', /^↑ 正在往上搜尋/);
     assert.equal(edgeOnly.highlight, 'prompt-60', edgeOnly.status);
     const traced = (await js('return window.scrollTrace();')).slice(previousScrolls);
     const probe = traced.findIndex(top => Math.abs(top - 60000) <= 2);
