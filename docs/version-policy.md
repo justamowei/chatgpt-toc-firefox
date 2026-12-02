@@ -66,7 +66,7 @@
 
 同步時保留原始 commit，只對指定分支做 fast-forward。遠端有新提交時先核對差異。同步失敗時，回報本機 SHA、最後核對的遠端 SHA 與具體阻礙。撤回動作依使用者授權處理指定的遠端版本標籤，版控目錄保留歷史紀錄及實際處理結果。
 
-本機 GCM 崩潰的限制延續：不再啟動本機 Git Credential Manager 或重試本機網路 Git 指令。必要時以 GitHub 連接器保存鏡像／bundle，再由一次性的 GitHub Actions Linux runner 讀取 bundle、核對來源、使用該次 job 的 GITHUB_TOKEN 同步原始 refs。恢復程式必須拒絕在本機執行；token 只在雲端 job 環境，不能寫入來源、remote URL 或輸出。
+本機 Git Credential Manager 曾崩潰。已用 GitHub CLI 登入時，可用它的 Git credential helper 同步原始提交。需要雲端恢復時，透過 GitHub 連接器與一次性的 GitHub Actions Linux runner 傳輸並核對 Git bundle。憑證由 CLI 或工作執行環境保管。
 
 雲端恢復只允許固定版本目錄指定的 tags、已明列的 feat/fix 工作分支、當前維護線及 main 的規範文件。功能 checkpoint 可先只同步該次工作分支；經驗收選定交付後再同步維護線與新 annotated tag。預先驗證所有 refs；產品 refs 以 atomic、非 force 更新。失敗不移動既有 tag，也不以來源鏡像 commit 假冒原始 SHA。
 
