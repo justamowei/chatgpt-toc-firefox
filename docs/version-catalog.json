@@ -349,19 +349,11 @@
     }
   },
   "mainBaseline": {
-    "version": "0.3.8",
-    "revision": "2026-12-02-v038-r14",
-    "branch": "main",
-    "runtimeCommit": "da11f11291e2c09e70ec3545e7514a367a7627b4",
-    "approvedAt": "2026-12-02",
-    "report": "prompt-group-navigation.md"
-  },
-  "workingCandidate": {
     "version": "0.3.9",
-    "revision": "2026-12-03-v039-r2",
-    "branch": "fix/direct-navigation-v039",
-    "status": "test-candidate",
-    "liveStatus": "PENDING",
+    "revision": "2026-12-03-v039-r3",
+    "branch": "main",
+    "runtimeCommit": "febe4a63802d09baf996f9dec841acbd6a16ffad",
+    "approvedAt": "2026-12-03",
     "report": "prompt-group-navigation.md"
   }
 }
