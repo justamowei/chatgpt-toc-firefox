@@ -23,7 +23,8 @@ try{
   await evaluate(`window.fixturePrompts=[...document.querySelectorAll('[data-message-author-role=user]')].map(n=>n.textContent);`);
   await test('V032-02 cached list toggles retain nodes and list scroll',async()=>{
     await mount(Array.from({length:600},(_,i)=>i));await wait(async()=> (await state()).scope.includes('600 則'));
-    await mount([111,112,113,114,115,116]);await wait(async()=> (await state()).marks===6);
+    await mount([111,112,113,114,115,116]);await wait(async()=> (await state()).scope.includes('目前掛載 6 則'));
+    assert.equal((await state()).marks,20);
     await click('.toggle');await wait(async()=> (await state()).rows===600 && (await state()).busy==='false');
     await evaluate(`const s=document.getElementById('chatgpt-toc-root').shadowRoot;window.keptRow=s.querySelector('#toc-list button');s.querySelector('#toc-list').scrollTop=150;window.listScroll=s.querySelector('#toc-list').scrollTop;window.listMutations=0;window.listObserver=new MutationObserver(records=>window.listMutations+=records.filter(r=>r.type==='childList').length);window.listObserver.observe(s.querySelector('#toc-list'),{childList:true,subtree:true});`);
     for(let i=0;i<10;i++){await click('.toggle');await click('.toggle');}
@@ -50,8 +51,8 @@ try{
     await driver.navigate().refresh();await wait(async()=> (await state())?.scope.includes('600 則'));
     if((await state()).expanded!=='true')await click('.toggle');await wait(async()=> (await state()).rows===600 && (await state()).archived===0);
     await evaluate(`window.fixturePrompts=[...document.querySelectorAll('[data-message-author-role=user]')].map(n=>n.textContent);`);
-    await mount([111,112,113,114,115,116]);await wait(async()=> (await state()).rows===600 && (await state()).archived===0 && (await state()).marks===6);
-    const s=await state();assert.equal(s.rows+s.archived,600);assert.equal(s.marks,6);await session.screenshot('restored-unverified-600.png');return s;
+    await mount([111,112,113,114,115,116]);await wait(async()=> (await state()).scope.includes('目前掛載 6 則'));
+    const s=await state();assert.equal(s.rows,600);assert.equal(s.archived,0);assert.equal(s.marks,20);await session.screenshot('restored-unverified-600.png');return s;
   });
   await test('V032-06 different conversation does not inherit cached prompts',async()=>{
     await driver.get(session.url.replace('/c/synthetic','/c/other-v032'));await wait(async()=>!!await state());await wait(async()=> (await state()).scope.includes('20 則'));

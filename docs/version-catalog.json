@@ -355,5 +355,13 @@
     "runtimeCommit": "febe4a63802d09baf996f9dec841acbd6a16ffad",
     "approvedAt": "2026-12-03",
     "report": "prompt-group-navigation.md"
+  },
+  "workingCandidate": {
+    "version": "0.3.10",
+    "revision": "2026-12-03-v0310-r1",
+    "branch": "fix/quick-directory-cached-prompts",
+    "status": "test-candidate",
+    "liveStatus": "PENDING",
+    "report": "prompt-group-navigation.md"
   }
 }

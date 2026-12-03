@@ -270,7 +270,9 @@ function start(): Instance {
     if (key !== railKey) {
       railKey = key;
       const first = renderedRail[0]?.id;
-      railEntries = store.entries.filter(entry => entry.stable && store.mounted.has(entry.id) && currentLocatable.has(entry.id));
+      // Keep the compact window filled from the same active directory used by
+      // the expanded list, even when the conversation unmounts older turns.
+      railEntries = store.entries.filter(entry => entry.stable && selectable(entry.id, entry.stable));
       railStart = Math.max(0, railEntries.findIndex(entry => entry.id === first));
     }
     updateCurrent();

@@ -105,22 +105,24 @@ try {
   await navigate(3);
   await wait(async () => (await state())?.highlight === rowId(3), 'earlier prompt verified again');
   await click('.toggle');
-  await click(`.mark[data-entry-id="${rowId(83)}"]`);
+  await click(`.mark[data-entry-id="${rowId(4)}"]`);
   await wait(async () => {
     const current = await state();
     return current?.progress === '↓ 跳轉' && current.progressVisible;
   }, 'downward mounted jump is visible in the collapsed rail');
-  await wait(async () => (await state())?.highlight === rowId(83), 'mounted tail prompt verified');
+  await wait(async () => (await state())?.highlight === rowId(4), 'mounted newer prompt verified');
   assert.equal((await state()).progressVisible, false);
   console.log('PASS: distant native link survives URL cleanup, verifies the prompt and preserves return position');
   console.log('PASS: collapsing keeps the direction visible until the mounted jump finishes');
 
   await open('draft');
-  await navigate(3);
-  await wait(async () => (await state())?.highlight === rowId(3), 'local jump with draft');
+  assert.equal(await js('return document.querySelector(`[data-turn-key="${arguments[0]}"]`) === null;', messageIds[70]), true);
+  await click('.toggle');
+  await click(`.mark[data-entry-id="${rowId(70)}"]`);
+  await wait(async () => (await state())?.highlight === rowId(70), 'unmounted compact marker uses verified local navigation');
   assert.equal((await state()).request, null);
   assert.equal(await js("return document.getElementById('prompt-textarea').value;"), 'Unsent synthetic draft');
-  console.log('PASS: draft uses local navigation and stays intact');
+  console.log('PASS: the collapsed rail locates an unmounted cached prompt and preserves the draft');
 
   await open('ignored');
   await navigate(3);
