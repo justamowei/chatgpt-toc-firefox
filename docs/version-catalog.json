@@ -358,7 +358,7 @@
   },
   "workingCandidate": {
     "version": "0.3.10",
-    "revision": "2026-12-06-v0310-r3",
+    "revision": "2026-12-06-v0310-r4",
     "branch": "fix/quick-directory-cached-prompts",
     "status": "test-candidate",
     "liveStatus": "PENDING",

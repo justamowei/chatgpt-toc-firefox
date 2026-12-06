@@ -10,6 +10,7 @@ type MountedWindow = { node: HTMLElement; ids: string[] }[];
 type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
 type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[] };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
+const mountSelector = turnScopeSelector + ', [data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"]';
 const clampScrollTop = (root: HTMLElement, top: number): number => Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
 const promptText = (value: string): string => value.normalize('NFC').replace(/\s+/g, ' ').trim();
 export interface LoadReport { phase: 'scan' | 'jump' | 'head'; added: number; steps: number; }
@@ -701,23 +702,28 @@ export class DomAdapter implements NavigationAdapter {
     this.lastAttempt = attempt;
     const observeScroll = () => { attempt.scrollEvents++; };
     const collection = targetId === null ? this.collection : null;
-    const main = document.querySelector('main');
+    const main = edge?.node.closest('main') ?? document.querySelector('main');
+    let wakeOnMount: (() => void) | undefined;
     // A mounted ID can remain unchanged while its answer streams, or while a
     // placeholder is replaced. These mutations defer boundary proof without
     // pretending that changed text or layout discovered another prompt.
-    const renderObserver = collection && main ? new MutationObserver(records => {
-      const relevant = records.some(record => {
+    const renderObserver = main ? new MutationObserver(records => {
+      if (signal.aborted) return;
+      const relevant = records.filter(record => {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
         return target && !target.closest('aside, nav, form, [role="textbox"], [contenteditable="true"], #chatgpt-toc-root');
       });
-      if (relevant && this.collection === collection && !signal.aborted) {
+      if (relevant.length && collection && this.collection === collection) {
         collection.lastRenderActivity = performance.now(); collection.boundary.reset();
       }
+      if (relevant.some(record => record.type === 'childList' &&
+        [...record.addedNodes, ...record.removedNodes].some(node =>
+          node instanceof Element && (node.matches(mountSelector) || node.querySelector(mountSelector))))) wakeOnMount?.();
     }) : null;
     // Geometry handles style/class changes with the same 2px tolerance; counting
     // every cosmetic mutation as rendering would make small jitter stall proof.
-    if (main) renderObserver?.observe(main, { subtree: true, childList: true, characterData: true,
-      attributes: true, attributeFilter: ['aria-busy', 'data-loading'] });
+    if (main) renderObserver?.observe(main, { subtree: true, childList: true,
+      ...(collection ? { characterData: true, attributes: true, attributeFilter: ['aria-busy', 'data-loading'] } : {}) });
     // Ancestors can differ from the old inferred root. Events are diagnostic
     // only; scroll pixels and events never prove a new mounted window.
     document.addEventListener('scroll', observeScroll, { capture: true, passive: true });
@@ -750,7 +756,7 @@ export class DomAdapter implements NavigationAdapter {
       }
       return await new Promise<boolean>(resolve => {
         const started = performance.now();
-        let timer: ReturnType<typeof setTimeout>, nudged = false, finished = false, lastNudgeAt = 0;
+        let timer: ReturnType<typeof setTimeout>, pollDue = 0, nudged = false, finished = false, lastNudgeAt = 0;
         let changedSince = started, last = beforeSignature;
         const finish = (progress: boolean) => {
           if (finished) return; finished = true; clearTimeout(timer); signal.removeEventListener('abort', aborted); resolve(progress);
@@ -816,9 +822,18 @@ export class DomAdapter implements NavigationAdapter {
             finish(added > 0 || currentSignature !== beforeSignature); return;
           }
           if (elapsed >= Math.max(0, timeout - 200)) { finish(false); return; }
-          timer = setTimeout(poll, physical && collection ? 240 : 64);
+          schedulePoll(physical && collection ? 240 : advanced ? Math.max(16, 50 - quiet) : 64);
         };
-        signal.addEventListener('abort', aborted, { once: true }); timer = setTimeout(poll, 64);
+        function schedulePoll(delay: number): void {
+          pollDue = performance.now() + delay;
+          timer = setTimeout(poll, delay);
+        }
+        wakeOnMount = () => {
+          if (finished || pollDue <= performance.now() + 16) return;
+          clearTimeout(timer);
+          schedulePoll(16);
+        };
+        signal.addEventListener('abort', aborted, { once: true }); schedulePoll(64);
       });
     } finally {
       renderObserver?.disconnect();
