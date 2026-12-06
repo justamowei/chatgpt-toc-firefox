@@ -17,10 +17,39 @@ const ids = store => store.entries.map(entry => entry.id);
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const memory = () => {
   const values = {}, writes = [];
-  return { values, writes, get: async key => ({ [key]: structuredClone(values[key]) }),
+  return { values, writes, get: async keys => Object.fromEntries(keys.map(key => [key, structuredClone(values[key])])),
     set: async patch => { writes.push(structuredClone(patch)); Object.assign(values, structuredClone(patch)); },
-    remove: async key => { delete values[key]; } };
+    remove: async keys => { for (const key of keys) delete values[key]; } };
 };
+
+test('an observed tail keeps its directory position across disconnected mounts and cache merges', async () => {
+  const store = new IndexStore();
+  const start = snapshot([entry('first'), entry('last')]);
+  store.merge({ ...start, observedHeadId: 'first' });
+  store.merge(snapshot([entry('middle')]));
+  const before = store.exportState();
+  assert.deepEqual(ids(store), ['first', 'last', 'middle']);
+  store.merge({ ...snapshot([entry('last')]), observedTailId: 'last' });
+  assert.deepEqual(ids(store), ['first', 'middle', 'last']);
+  assert.equal(store.seekOffset('last', ['middle']), null);
+  const storage = memory(), broker = new CacheBroker(storage);
+  await broker.save(before);
+  await broker.save(store.exportState());
+  assert.equal(Object.hasOwn(storage.values[CACHE_KEY].records[0].state, 'observedTailId'), false,
+    'keep the original index readable by earlier revisions');
+  const saved = await broker.load(context);
+  assert.equal(saved.observedTailId, 'last');
+  const restored = new IndexStore();
+  assert.equal(restored.restoreState(saved, snapshot([entry('middle')])), true);
+  assert.deepEqual(ids(restored), ['first', 'middle', 'last']);
+
+  restored.merge(snapshot([entry('last'), entry('new-last')]));
+  assert.equal(restored.exportState().observedTailId, undefined, 'a newer observed prompt supersedes the tail witness');
+  restored.merge({ ...snapshot([entry('last')]), observedTailId: 'last' });
+  assert.equal(restored.exportState().observedTailId, undefined, 'do not accept a tail with a known successor');
+  restored.merge({ ...snapshot([entry('new-last')]), observedTailId: 'new-last' });
+  assert.deepEqual(ids(restored), ['first', 'last', 'middle', 'new-last']);
+});
 
 test('stable plain data round-trips after F5, mounts only current DOM and cannot retain completeness proof', () => {
   const before = new IndexStore();

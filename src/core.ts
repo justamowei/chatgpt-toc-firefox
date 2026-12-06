@@ -1,6 +1,6 @@
 export type Completeness = 'unknown' | 'partial' | 'verified-complete';
 export interface Entry { id: string; text: string; stable: boolean; slot?: string; }
-export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; submittedEdit?: { epoch: number; previous: string; replacement: string }; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
+export interface Snapshot { entries: Entry[]; context: string; branch: string | null; invalidated?: boolean; disputedUserIds?: ReadonlySet<string>; observedHeadId?: string; observedTailId?: string; submittedEdit?: { epoch: number; previous: string; replacement: string }; submittedAppend?: { epoch: number; after: string; id: string }; messages?: { id: string; role: 'user' | 'assistant'; apiId: string | null }[]; }
 export interface CompleteProof { source: 'conversation-structure'; branch: string; exhausted: boolean; orderedIds: string[]; }
 export interface Settings { auto: boolean; expanded: boolean; collectionMinutes: number; collectionWaitMinutes: number; }
 export const DEFAULT_SETTINGS: Settings = { auto: true, expanded: false, collectionMinutes: 10, collectionWaitMinutes: 1 };
@@ -47,6 +47,7 @@ export interface StoredIndex {
   quarantine: StoredGeneration[]; limitReason: 'entries' | 'characters' | null;
   recovery?: { candidateIds: string[] };
   observedHeadId?: string;
+  observedTailId?: string;
   retiredIds?: string[];
 }
 function exactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
@@ -56,6 +57,7 @@ function exactKeys(value: unknown, keys: string[]): value is Record<string, unkn
 export function validStoredIndex(value: unknown): value is StoredIndex {
   if (!exactKeys(value, ['version', 'context', 'branch', 'entries', 'segments', 'quarantine', 'limitReason', ...(Object.hasOwn(value ?? {}, 'recovery') ? ['recovery'] : []),
     ...(Object.hasOwn(value ?? {}, 'observedHeadId') ? ['observedHeadId'] : []),
+    ...(Object.hasOwn(value ?? {}, 'observedTailId') ? ['observedTailId'] : []),
     ...(Object.hasOwn(value ?? {}, 'retiredIds') ? ['retiredIds'] : [])]) || value.version !== 1 ||
     typeof value.context !== 'string' || !value.context || value.context.length > 2048 ||
     !(value.branch === null || typeof value.branch === 'string' && !!value.branch && value.branch.length <= 4096) ||
@@ -87,6 +89,7 @@ export function validStoredIndex(value: unknown): value is StoredIndex {
   };
   if (!group(value.entries, value.segments)) return false;
   if (Object.hasOwn(value, 'observedHeadId') && !(value.entries as Entry[]).some(entry => entry.id === value.observedHeadId)) return false;
+  if (Object.hasOwn(value, 'observedTailId') && !(value.entries as Entry[]).some(entry => entry.id === value.observedTailId)) return false;
   if (Object.hasOwn(value, 'recovery')) {
     if (!exactKeys(value.recovery, ['candidateIds']) || !Array.isArray(value.recovery.candidateIds)) return false;
     const ids = new Set((value.entries as Entry[]).map(entry => entry.id)), candidates = value.recovery.candidateIds;
@@ -118,6 +121,7 @@ export function cleanStoredIndex(state: StoredIndex): StoredIndex {
   const cleaned = { ...active, quarantine };
   const ids = new Set(active.entries.map(entry => entry.id));
   if (cleaned.observedHeadId && !ids.has(cleaned.observedHeadId)) delete cleaned.observedHeadId;
+  if (cleaned.observedTailId && !ids.has(cleaned.observedTailId)) delete cleaned.observedTailId;
   if (cleaned.recovery) {
     const candidateIds = cleaned.recovery.candidateIds.filter(id => ids.has(id));
     if (candidateIds.length) cleaned.recovery = { candidateIds };
@@ -171,6 +175,7 @@ export class IndexStore {
   private retiredIds = new Set<string>();
   private graph: OrderGraph = new Map();
   private observedHeadId?: string;
+  private observedTailId?: string;
   private count = 0;
   private characters = 0;
   private limits: CacheLimits;
@@ -216,6 +221,7 @@ export class IndexStore {
         reason: generation.reason, entries, segments: segments(generation.segments, entries), ordered: generation.ordered,
       }; }).filter(generation => generation.entries.length), limitReason: this.limitReason,
       ...(this.observedHeadId ? { observedHeadId: this.observedHeadId } : {}),
+      ...(this.observedTailId ? { observedTailId: this.observedTailId } : {}),
       ...(this.retiredIds.size ? { retiredIds: [...this.retiredIds] } : {}),
       ...(this.recoveredIds.size ? { recovery: { candidateIds: entries.filter(entry => this.recoveredIds.has(entry.id)).map(entry => entry.id) } } : {}) };
   }
@@ -294,12 +300,14 @@ export class IndexStore {
     this.characters = [...this.entries, ...this.quarantine.flatMap(generation => generation.entries)].reduce((count, entry) => count + entry.text.length, 0);
     this.limitReason = this.count >= this.limits.entries ? 'entries' : this.characters >= this.limits.characters ? 'characters' : null;
     if (state.observedHeadId && this.graph.has(state.observedHeadId)) this.observedHeadId = state.observedHeadId;
+    if (state.observedTailId && this.graph.get(state.observedTailId)?.size === 0) this.observedTailId = state.observedTailId;
     this.reorder(); this.merge(snapshot); this.completeness = this.retainedCount ? 'partial' : 'unknown'; this.cacheRevision++;
     return true;
   }
   reset(context = this.context, branch: string | null = this.branch): void {
     this.epoch++; this.entries = []; this.mounted.clear(); this.completeness = 'unknown'; this.context = context; this.branch = branch;
-    this.graph.clear(); this.observedHeadId = undefined; this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear(); this.retiredIds.clear();
+    this.graph.clear(); this.observedHeadId = undefined; this.observedTailId = undefined;
+    this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear(); this.retiredIds.clear();
     this.count = 0; this.characters = 0; this.limitReason = null; this.cacheRevision++;
   }
   private applyEdit(edit: Snapshot['submittedEdit'], items: Map<string, Entry>): boolean {
@@ -462,6 +470,16 @@ export class IndexStore {
       this.observedHeadId = head;
       changed = true;
     }
+    if (this.observedTailId && this.graph.get(this.observedTailId)?.size !== 0) {
+      this.observedTailId = undefined;
+      changed = true;
+    }
+    const tail = snapshot.observedTailId;
+    if (!snapshot.invalidated && !orderChanged && tail && currentTexts.has(tail) && byId.get(tail)?.stable &&
+      !snapshot.disputedUserIds?.has(tail) && this.graph.get(tail)?.size === 0 && tail !== this.observedTailId) {
+      this.observedTailId = tail;
+      changed = true;
+    }
     if (edited && snapshot.submittedEdit && !byId.has(snapshot.submittedEdit.replacement)) this.removeVertex(snapshot.submittedEdit.replacement);
     this.entries = [...byId.values()];
     if (changed) this.reorder();
@@ -477,13 +495,15 @@ export class IndexStore {
   private removeVertex(id: string): void {
     removeGraphVertex(this.graph, id);
     if (this.observedHeadId === id) this.observedHeadId = undefined;
+    if (this.observedTailId === id) this.observedTailId = undefined;
   }
   private isolate(reason: QuarantineReason): void {
     const stable = this.entries.filter(e => e.stable), ids = new Set(stable.map(e => e.id));
     if (stable.length) this.quarantine.push({ epoch: this.epoch, reason, entries: stable,
       segments: this.segments.map(s => ({ ids: s.ids.filter(id => ids.has(id)), ordered: s.ordered })).filter(s => s.ids.length), ordered: this.ordered });
     for (const e of this.entries) if (!e.stable) { this.count--; this.characters -= e.text.length; }
-    this.epoch++; this.entries = []; this.graph.clear(); this.observedHeadId = undefined; this.segments = []; this.ordered = true; this.recoveredIds.clear();
+    this.epoch++; this.entries = []; this.graph.clear(); this.observedHeadId = undefined; this.observedTailId = undefined;
+    this.segments = []; this.ordered = true; this.recoveredIds.clear();
   }
   private graphSegments(): ObservedSegment[] {
     const neighbors = new Map([...this.graph.keys()].map(id => [id, new Set<string>()]));
@@ -500,6 +520,11 @@ export class IndexStore {
     const head = this.observedHeadId;
     const headIndex = head ? components.findIndex(component => component.includes(head)) : -1;
     if (headIndex > 0) components.unshift(components.splice(headIndex, 1)[0]);
+    const tail = this.observedTailId;
+    const tailIndex = tail ? components.findIndex(component => component.includes(tail)) : -1;
+    if (tailIndex >= 0 && (!head || !components[tailIndex].includes(head)) && tailIndex < components.length - 1) {
+      components.push(components.splice(tailIndex, 1)[0]);
+    }
     return components.map(component => {
       const local = orderedGraph(new Map(component.map(id => [id, this.graph.get(id)!])), head);
       return { ids: local.ids, ordered: local.ordered };
@@ -514,6 +539,13 @@ export class IndexStore {
     const byId = new Map(this.entries.map(e => [e.id, e]));
     // Grouped presentation order is deliberately not asserted as conversation order.
     this.entries = this.segments.flatMap(segment => segment.ids.map(id => byId.get(id)!));
+    // Head and tail can share a component even while middle groups are disconnected.
+    // Keep their navigation evidence intact and put only the confirmed tail last.
+    const tail = this.observedTailId;
+    if (tail && tail !== this.observedHeadId && this.entries.at(-1)?.id !== tail) {
+      const tailIndex = this.entries.findIndex(entry => entry.id === tail);
+      if (tailIndex >= 0) this.entries.push(this.entries.splice(tailIndex, 1)[0]);
+    }
   }
   verifyComplete(proof: CompleteProof): boolean {
     const ids = this.entries.map(e => e.id);

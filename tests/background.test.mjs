@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { transform } from 'esbuild';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 await mkdir('artifacts/background', { recursive: true });
-for (const name of ['core', 'config', 'persistence', 'background']) {
+for (const name of ['core', 'config', 'persistence', 'native-navigation', 'background']) {
   const result = await transform(await readFile(`src/${name}.ts`, 'utf8'), {
     loader: 'ts', format: 'esm', target: 'es2022', define: { __FIXTURE__: 'false', __REVISION__: '"mock"' },
   });
-  await writeFile(`artifacts/background/${name}.mjs`, result.code.replace(/from "\.\/(core|config|persistence)"/g, 'from "./$1.mjs"'));
+  await writeFile(`artifacts/background/${name}.mjs`, result.code.replace(/from "\.\/(core|config|persistence|native-navigation)"/g, 'from "./$1.mjs"'));
 }
 const { IndexStore } = await import('../artifacts/background/core.mjs');
 const { CACHE_KEY } = await import('../artifacts/background/persistence.mjs');
@@ -22,7 +22,7 @@ async function setup(initial = {}, granted = true) {
     storage: { local: {
       get: async keys => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, structuredClone(values[key])])),
       set: async patch => { writes.push(structuredClone(patch)); Object.assign(values, structuredClone(patch)); },
-      remove: async key => { delete values[key]; },
+      remove: async keys => { for (const key of Array.isArray(keys) ? keys : [keys]) delete values[key]; },
     } },
     runtime: { id: 'extension-id', getURL: file => `moz-extension://mock/${file}`, onConnect: event(), onMessage: event(), onInstalled: event(), onStartup: event(), openOptionsPage: async () => {} },
     permissions: { contains: async () => granted, request: async () => { calls.push('request'); return true; }, remove: async () => { calls.push('remove-permission'); return true; }, onRemoved: event(), onAdded: event() },
@@ -84,7 +84,7 @@ test('collection minutes persist independently of automatic and expanded prefere
 
 test('collection settings reject invalid ranges, types, extra keys and any unverified options sender', async () => {
   const app = await setup(); const before = structuredClone(app.values.settings), writeCount = app.writes.length;
-  for (const minutes of [0, 11, -1, 1.5, NaN, Infinity, '3', null, undefined, true]) {
+  for (const minutes of [0, 21, -1, 1.5, NaN, Infinity, '3', null, undefined, true]) {
     assert.equal(app.send({ kind: 'collection:set', minutes }, app.options), undefined);
   }
   assert.equal(app.send({ kind: 'collection:set', minutes: 3, expanded: false }, app.options), undefined);

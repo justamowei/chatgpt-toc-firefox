@@ -150,7 +150,22 @@ export class DomAdapter implements NavigationAdapter {
           !this.boundaryLoading(root, viewport)) observedHeadId = firstPrompt.id;
       }
     }
-    return { entries, context, branch, disputedUserIds: new Set(this.disputedUserIds), submittedAppend, submittedEdit, observedHeadId };
+    let observedTailId: string | undefined;
+    const lastTurn = turns.at(-1);
+    const lastPrompt = newest?.stable ? nodes.get(newest.id) : undefined;
+    if (lastTurn && newest?.stable && lastPrompt && (lastTurn.node === lastPrompt || lastTurn.role === 'assistant')) {
+      const root = this.scroller(lastTurn.node);
+      if (root.contains(lastPrompt) && root.contains(lastTurn.node) && root.scrollHeight > root.clientHeight + 2 &&
+        root.scrollHeight - root.clientHeight - root.scrollTop <= 2) {
+        // The last answer can still be visible after its prompt has scrolled out.
+        const promptRect = lastPrompt.getBoundingClientRect();
+        const viewport = this.viewport(root), rect = this.shell(lastTurn.node).getBoundingClientRect();
+        if (promptRect.width > 0 && promptRect.height > 0 && rect.width > 0 && rect.height > 0 &&
+          rect.bottom > viewport.top && rect.top < viewport.bottom &&
+          !this.boundaryLoading(root, viewport)) observedTailId = newest.id;
+      }
+    }
+    return { entries, context, branch, disputedUserIds: new Set(this.disputedUserIds), submittedAppend, submittedEdit, observedHeadId, observedTailId };
   }
   readRemoved(records: MutationRecord[]): Entry[][] {
     const groups: Entry[][] = [];

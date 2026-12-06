@@ -1,13 +1,14 @@
 import { CACHE_LIMITS, cleanStoredIndex, IndexStore, validStoredIndex, type Snapshot, type StoredGeneration, type StoredIndex } from './core';
 
 export const CACHE_KEY = 'toc-index-v1';
+const CACHE_TAILS_KEY = 'toc-index-v1-tails';
 export const PROFILE_LIMITS = { characters: 6_000_000 };
 export interface IndexBackend { load(context: string): Promise<unknown>; save(state: StoredIndex): Promise<void>; clearPage?(context: string): Promise<void>; }
 export type PersistenceStatus = 'loading' | 'pending' | 'saved' | 'error' | 'off';
 interface LocalStorage {
-  get(key: string): Promise<Record<string, unknown>>;
+  get(keys: string[]): Promise<Record<string, unknown>>;
   set(values: Record<string, unknown>): Promise<void>;
-  remove(key: string): Promise<void>;
+  remove(keys: string[]): Promise<void>;
 }
 interface RecordCache { touched: number; state: StoredIndex; }
 interface ProfileCache { version: 1; records: RecordCache[]; }
@@ -59,11 +60,12 @@ export function mergeStoredIndices(previous: StoredIndex, incoming: StoredIndex)
       const entries = new Map(state.entries.map(entry => [entry.id, entry]));
       for (const segment of state.segments) {
         const items = segment.ids.map(id => entries.get(id)!);
-        const head = state.observedHeadId;
+        const head = state.observedHeadId, tail = state.observedTailId;
         if (segment.ordered) store.merge({ context: state.context, branch: state.branch, entries: items,
-          observedHeadId: head && segment.ids.includes(head) ? head : undefined });
+          observedHeadId: head && segment.ids.includes(head) ? head : undefined,
+          observedTailId: tail && segment.ids.includes(tail) ? tail : undefined });
         else for (const entry of items) store.merge({ context: state.context, branch: state.branch, entries: [entry],
-          observedHeadId: head === entry.id ? head : undefined });
+          observedHeadId: head === entry.id ? head : undefined, observedTailId: tail === entry.id ? tail : undefined });
       }
     };
     observe(next);
@@ -98,6 +100,7 @@ export function mergeStoredIndices(previous: StoredIndex, incoming: StoredIndex)
   active.entries = active.entries.filter(entry => allowed.get(entry.id)?.has(entry.text));
   const activeIds = new Set(active.entries.map(entry => entry.id));
   if (active.observedHeadId && !activeIds.has(active.observedHeadId)) delete active.observedHeadId;
+  if (active.observedTailId && !activeIds.has(active.observedTailId)) delete active.observedTailId;
   if (active.recovery) {
     active.recovery.candidateIds = active.recovery.candidateIds.filter(id => activeIds.has(id));
     if (!active.recovery.candidateIds.length) delete active.recovery;
@@ -134,8 +137,26 @@ export class CacheBroker implements IndexBackend {
     const task = this.queue.then(work); this.queue = task.catch(() => {}); return task;
   }
   private async profile(): Promise<ProfileCache> {
-    const result = await this.storage.get(CACHE_KEY);
-    return validProfile(result[CACHE_KEY]) ? structuredClone(result[CACHE_KEY]) : { version: 1, records: [] };
+    const values = await this.storage.get([CACHE_KEY, CACHE_TAILS_KEY]);
+    const stored = values[CACHE_KEY];
+    if (!validProfile(stored)) return { version: 1, records: [] };
+    const profile = structuredClone(stored);
+    const tails = values[CACHE_TAILS_KEY] as Record<string, { touched: number; id: string }> | undefined;
+    for (const { state, touched } of profile.records) {
+      const tail = tails?.[state.context];
+      if (tail?.touched === touched && tail.id && state.entries.at(-1)?.id === tail.id) state.observedTailId = tail.id;
+    }
+    return profile;
+  }
+  private writeProfile(profile: ProfileCache): Promise<void> {
+    // Older revisions strictly validate the original cache shape.
+    const tails: Record<string, { touched: number; id: string }> = {};
+    const records = profile.records.map(({ state, touched }) => {
+      const { observedTailId, ...legacyState } = state;
+      if (observedTailId) tails[state.context] = { touched, id: observedTailId };
+      return { state: legacyState, touched };
+    });
+    return this.storage.set({ [CACHE_KEY]: { ...profile, records }, [CACHE_TAILS_KEY]: tails });
   }
   load(context: string): Promise<unknown> {
     return this.serial(async () => {
@@ -144,7 +165,7 @@ export class CacheBroker implements IndexBackend {
       if (!record) return undefined;
       record.state = cleanStoredIndex(record.state);
       record.touched = Math.max(0, Math.floor(this.now()));
-      await this.storage.set({ [CACHE_KEY]: profile });
+      await this.writeProfile(profile);
       return structuredClone(record.state);
     });
   }
@@ -165,7 +186,7 @@ export class CacheBroker implements IndexBackend {
         if (characters > PROFILE_LIMITS.characters) break;
         bounded.records.push(record);
       }
-      await this.storage.set({ [CACHE_KEY]: bounded });
+      await this.writeProfile(bounded);
     });
   }
   clearPage(context: string): Promise<void> {
@@ -173,10 +194,10 @@ export class CacheBroker implements IndexBackend {
     return this.serial(async () => {
       const profile = await this.profile();
       const records = profile.records.filter(record => record.state.context !== context);
-      if (records.length !== profile.records.length) await this.storage.set({ [CACHE_KEY]: { version: 1, records } });
+      if (records.length !== profile.records.length) await this.writeProfile({ version: 1, records });
     });
   }
-  clear(): Promise<void> { return this.serial(() => this.storage.remove(CACHE_KEY)); }
+  clear(): Promise<void> { return this.serial(() => this.storage.remove([CACHE_KEY, CACHE_TAILS_KEY])); }
 }
 
 export function runtimeIndexBackend(send: (message: unknown) => Promise<unknown> = message => browser.runtime.sendMessage(message)): IndexBackend {
