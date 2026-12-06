@@ -54,8 +54,9 @@ function start(): Instance {
   const toggle = button('目錄', () => setExpanded(!expanded), 'toggle'); toggle.setAttribute('aria-controls', panel.id);
   const railProgress = make('span', 'nav-progress'); railProgress.setAttribute('role', 'status');
   const markers = make('div', 'markers'), markTrack = make('div', 'mark-track'), markList = make('div', 'mark-list');
+  const markMotion = make('span', 'mark-motion'); markMotion.setAttribute('aria-hidden', 'true');
   const markCursor = make('span', 'mark-cursor'); markCursor.hidden = true; markCursor.setAttribute('aria-hidden', 'true');
-  markTrack.append(markList, markCursor); markers.append(markTrack); rail.append(toggle, railProgress, markers);
+  markTrack.append(markList, markCursor, markMotion); markers.append(markTrack); rail.append(toggle, railProgress, markers);
   const header = make('header'), title = make('h2', '', '對話目錄'), close = button('×', () => setExpanded(false), 'close'); close.setAttribute('aria-label', '收合目錄');
   header.append(title, close);
   const searchWrap = make('div', 'search'), label = make('label', '', '搜尋已收錄提問'), input = make('input');
@@ -111,6 +112,7 @@ function start(): Instance {
   }
   function showNavigation(state: NavState, message = labels[state], indicator = ''): void {
     host.dataset.navigation = state; showProgress(message, indicator);
+    markers.removeAttribute('data-waiting');
     if (state === 'loading' && collecting) markers.dataset.direction = 'older';
     else delete markers.dataset.direction;
     stop.hidden = state !== 'loading'; earlier.disabled = state === 'loading';
@@ -202,9 +204,12 @@ function start(): Instance {
       markList.replaceChildren(...buttons);
       if (focused) (railButtons.get(focused) ?? toggle).focus({ preventScroll: true });
     }
-    const active = prompt && railButtons.get(prompt);
-    if (active) markCursor.style.transform = `translateY(${active.offsetTop}px)`;
-    markCursor.hidden = !active;
+    const active = index >= railStart && index < railStart + visible.length;
+    if (active) {
+      const transform = `translateY(calc(${index - railStart} * var(--mark-size)))`;
+      if (markCursor.style.transform !== transform) markCursor.style.transform = transform;
+    }
+    if (markCursor.hidden === active) markCursor.hidden = !active;
   }
   function render(): void {
     if (!alive) return;
@@ -314,12 +319,12 @@ function start(): Instance {
     host.setAttribute('data-theme', document.documentElement.classList.contains('dark') ? 'dark' : document.documentElement.classList.contains('light') ? 'light' : 'system');
     if (navigator.state === 'loading' && collecting) {
       const waiting = adapter.headQuietMs > 0;
-      stop.textContent = waiting ? '結束等待' : '停止';
+      const stopLabel = waiting ? '結束等待' : '停止';
+      if (stop.textContent !== stopLabel) stop.textContent = stopLabel;
+      markers.toggleAttribute('data-waiting', waiting);
       if (waiting) {
-        delete markers.dataset.direction;
         showProgress(`已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`, '等待補載');
       } else {
-        markers.dataset.direction = 'older';
         showProgress(`↑ 正在往上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`, '↑ 收集');
       }
     }

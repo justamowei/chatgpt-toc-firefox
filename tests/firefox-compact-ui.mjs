@@ -17,10 +17,12 @@ const wait = predicate => driver.wait(predicate, 10000);
 const motion = () => evaluate(`
   const shadow = document.getElementById('chatgpt-toc-root').shadowRoot;
   const cursor = shadow.querySelector('.mark-cursor');
-  const track = shadow.querySelector('.mark-track');
+  const track = shadow.querySelector('.mark-motion');
   const effect = getComputedStyle(track, '::after');
+  const frames = track.getAnimations({subtree:true}).find(animation => animation.animationName === 'mark-travel')?.effect.getKeyframes() ?? [];
   return { direction: shadow.querySelector('.markers').dataset.direction, cursor: cursor.style.transform,
     current: shadow.querySelector('.mark[aria-current=true]')?.dataset.entryId, effect: effect.animationName,
+    transformOnly: frames.some(frame => frame.transform) && frames.every(frame => !('insetBlockStart' in frame)),
     reversed: effect.animationDirection === 'reverse', reduced: matchMedia('(prefers-reduced-motion: reduce)').matches };
 `);
 async function prompts(count) {
@@ -102,7 +104,7 @@ try {
     await wait(async () => {
       const step = await motion();
       return step.direction === 'newer' && step.current === expected && step.cursor !== initial.cursor &&
-        (step.reduced || step.effect === 'mark-travel' && !step.reversed);
+        (step.reduced || step.effect === 'mark-travel' && step.transformOnly && !step.reversed);
     });
     await wait(async () => (await state()).nav === 'located' && (await state()).highlight === expected);
     assert.equal((await motion()).direction, null);
@@ -110,7 +112,7 @@ try {
     await wait(async () => {
       const step = await motion();
       return step.direction === 'older' && step.current === first &&
-        (step.reduced || step.effect === 'mark-travel' && step.reversed);
+        (step.reduced || step.effect === 'mark-travel' && step.transformOnly && step.reversed);
     });
     await wait(async () => (await state()).nav === 'located' && (await state()).highlight === first);
     assert.equal((await state()).marks.length, 20); assert.equal((await state()).recorded, 120);
