@@ -42,6 +42,7 @@ export class DomAdapter implements NavigationAdapter {
   private triedMessageAnchor = false;
   private rankProbe: RankProbe | 'done' | null = null;
   private adjacent = new Map<string, string>();
+  private answerPrompts = new Map<string, string>();
   private collection: { waitMs: number; boundary: CollectionBoundaryWitness; lastRenderActivity: number; anchor?: { root: HTMLElement; signature: string } } | null = null;
   private lastAttempt: Attempt | null = null;
   private lastGap: { root: HTMLElement; older: string; newer: string; top: number } | null = null;
@@ -301,12 +302,31 @@ export class DomAdapter implements NavigationAdapter {
       stationary ?? document.scrollingElement as HTMLElement ?? document.documentElement;
   }
   remember(): void {
-    if (this.hintEpoch !== this.store.epoch) { this.geometry.reset(); this.geometryRoot = null; this.adjacent.clear(); this.collection = null; this.hintEpoch = this.store.epoch; }
+    if (this.hintEpoch !== this.store.epoch) {
+      this.geometry.reset(); this.geometryRoot = null; this.adjacent.clear(); this.answerPrompts.clear();
+      this.collection = null; this.hintEpoch = this.store.epoch;
+    }
     const scroller = this.scroller(this.nodes.values().next().value);
     const top = scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
-    const measured = readTurns().filter(t => t.stableId && t.node.isConnected && scroller.contains(t.node)).map(t => {
-      const rect = t.node.getBoundingClientRect();
-      return { id: t.stableId!, role: t.role, y: scroller.scrollTop + rect.top - top, height: rect.height };
+    const turns = readTurns().filter(turn => turn.node.isConnected && scroller.contains(turn.node))
+      .map(turn => ({ ...turn, rect: turn.node.getBoundingClientRect() }));
+    let previous: typeof turns[number] | undefined;
+    const measured = turns.flatMap(turn => {
+      const { stableId: id, role, rect } = turn;
+      // Learn the answer's prompt while those two turns coexist. A distant
+      // mounted prompt (or an intervening unresolved turn) gives no witness.
+      if (id && role === 'assistant' && previous?.role === 'user' && previous.stableId &&
+        this.nodes.get(id) === turn.node && this.nodes.get(previous.stableId) === previous.node &&
+        this.store.canSeek(previous.stableId) && rect.width > 0 && rect.height > 0 && previous.rect.height > 0) {
+        const gap = rect.top - previous.rect.bottom;
+        const slot = Number(turn.slot?.match(/^conversation-turn-(\d+)$/)?.[1]);
+        const promptSlot = Number(previous.slot?.match(/^conversation-turn-(\d+)$/)?.[1]);
+        if (gap >= -2 && gap <= Math.max(100, scroller.clientHeight * .35) &&
+          (!Number.isFinite(slot) || !Number.isFinite(promptSlot) || slot === promptSlot + 1 || this.shell(previous.node) === this.shell(turn.node)) &&
+          (this.answerPrompts.has(id) || this.answerPrompts.size < 5000)) this.answerPrompts.set(id, previous.stableId);
+      }
+      previous = turn;
+      return id ? [{ id, role, y: scroller.scrollTop + rect.top - top, height: rect.height }] : [];
     });
     if (!measured.length) return;
     if (this.geometryRoot !== scroller) {
@@ -506,18 +526,19 @@ export class DomAdapter implements NavigationAdapter {
     return false;
   }
   direction(id: string): Direction {
-    return this.directionHint(id) ?? this.unconfirmedDirection;
+    const confirmed = this.directionHint(id);
+    if (confirmed) this.unconfirmedDirection = confirmed;
+    return this.unconfirmedDirection;
   }
   reverseUnconfirmed(id: string): boolean {
     if (this.reversedUnconfirmed || this.directionHint(id) !== null) return false;
-    this.reversedUnconfirmed = true; this.unconfirmedDirection = 'newer'; return true;
+    this.reversedUnconfirmed = true;
+    this.unconfirmedDirection = this.unconfirmedDirection === 'older' ? 'newer' : 'older';
+    return true;
   }
   distanceTo(id: string): number | null {
-    const anchor = this.nearestVisiblePrompt();
-    if (!anchor) return null;
-    const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
-    const offset = this.store.seekOffset(targetId, [anchor]);
-    return offset === null ? null : Math.abs(offset);
+    const reference = this.readingReference(id, this.scroller(this.nodes.values().next().value));
+    return reference ? Math.abs(reference.offset) : null;
   }
   prefersNativeJump(id: string): boolean {
     if (this.mounted(id)) return false;
@@ -526,17 +547,26 @@ export class DomAdapter implements NavigationAdapter {
     return this.messageAnchor(root, id, this.frontier(root)) === null && !this.mountedGap(root, id) &&
       this.measuredJump(root, id, this.direction(id)) === null;
   }
-  private directionHint(id: string): Direction | null {
+  private readingReference(id: string, root: HTMLElement): { anchor: string; offset: number } | null {
     const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
-    const scroller = this.scroller(this.nodes.values().next().value);
-    const viewport = this.viewport(scroller);
-    const visible = this.store.entries.filter(e => {
-      const node = this.nodes.get(e.id), rect = node?.getBoundingClientRect();
-      return !!rect && rect.bottom > viewport.top && rect.top < viewport.bottom;
-    });
-    // ChatGPT can keep the last two turns mounted while reading far earlier.
-    const anchor = visible[0] ?? this.store.entries.find(e => this.mounted(e.id));
-    return this.store.seekDirection(targetId, anchor ? [anchor.id] : this.store.mounted);
+    const viewport = this.viewport(root);
+    let reference: { anchor: string; offset: number } | null = null, distance = Infinity;
+    for (const [mountedId, node] of this.nodes) {
+      if (!node.isConnected || !root.contains(node)) continue;
+      const prompt = this.store.mounted.has(mountedId);
+      const anchor = prompt ? mountedId : this.answerPrompts.get(mountedId);
+      if (!anchor || !this.store.canSeek(anchor)) continue;
+      const rect = (prompt ? node : this.shell(node)).getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.bottom <= viewport.top || rect.top >= viewport.bottom) continue;
+      const offset = !prompt && targetId === anchor ? 0 : this.store.seekOffset(targetId, [anchor]);
+      const next = Math.max(0, rect.top - viewport.top);
+      if (offset !== null && next < distance) { reference = { anchor, offset }; distance = next; }
+    }
+    return reference;
+  }
+  private directionHint(id: string, root = this.scroller(this.nodes.values().next().value)): Direction | null {
+    const reference = this.readingReference(id, root);
+    return reference ? reference.offset <= 0 ? 'older' : 'newer' : null;
   }
   private shell(node: HTMLElement): HTMLElement {
     return node.closest<HTMLElement>(turnScopeSelector) ?? node;
@@ -607,10 +637,11 @@ export class DomAdapter implements NavigationAdapter {
   }
   private measuredJump(root: HTMLElement, id: string, direction: Direction): number | null {
     if (this.triedMeasuredJump || root !== this.geometryRoot || this.returnWitness?.id === id) return null;
-    const anchorId = this.nearestVisiblePrompt(root);
+    const anchorId = this.readingReference(id, root)?.anchor;
     const segment = this.store.segments.find(part => part.ordered && part.ids.includes(id));
     if (!anchorId || !segment?.ids.includes(anchorId)) return null;
-    const anchor = this.nodes.get(anchorId)!;
+    const anchor = this.nodes.get(anchorId);
+    if (!anchor?.isConnected || !root.contains(anchor)) return null;
     const y = root.scrollTop + anchor.getBoundingClientRect().top - this.viewport(root).top;
     const top = this.geometry.estimate(id, [{ id: anchorId, y }], segment.ids, root.clientWidth);
     if (top === null || top < 0 || top > root.scrollHeight - root.clientHeight) return null;
@@ -629,7 +660,7 @@ export class DomAdapter implements NavigationAdapter {
     const top = root.scrollTop + markers[0].getBoundingClientRect().top - this.viewport(root).top;
     return Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
   }
-  private rankJump(root: HTMLElement, id: string, window: MountedWindow): number | null {
+  private rankJump(root: HTMLElement, id: string, window: MountedWindow, knownDirection: Direction | null): number | null {
     if (this.triedMeasuredJump || this.triedMessageAnchor || this.rankProbe === 'done') return null;
     const segment = this.store.segments.find(part => part.ordered && part.ids.includes(id));
     if (!segment || segment.ids.length < 8) return null;
@@ -663,18 +694,21 @@ export class DomAdapter implements NavigationAdapter {
     const estimated = estimateRankTop(target, segment.ids.length, extent, samples);
     if (estimated === null) return null;
     const top = Math.max(0, Math.min(estimated, extent - height));
-    if (Math.abs(top - root.scrollTop) < height || probe.requests.some(previous => Math.abs(previous - top) < height / 2)) return null;
+    const delta = top - root.scrollTop;
+    if (Math.abs(delta) < height || (knownDirection && (delta < 0 ? 'older' : 'newer') !== knownDirection) ||
+      probe.requests.some(previous => Math.abs(previous - top) < height / 2)) return null;
     probe.requests.push(top);
     return top;
   }
-  private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction, hasGap: boolean): Jump | null {
+  private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction,
+    hasGap: boolean, knownDirection: Direction | null): Jump | null {
     if (target === null || !this.store.canSeek(target) || this.returnWitness?.id === target) return null;
     const anchor = this.messageAnchor(root, target, window);
     if (anchor !== null) return { method: 'message-anchor', top: anchor };
     if (hasGap) return null;
     const measured = this.measuredJump(root, target, direction);
     if (measured !== null) return { method: 'measured-jump', top: measured };
-    const rank = this.rankJump(root, target, window);
+    const rank = this.rankJump(root, target, window, knownDirection);
     return rank === null ? null : { method: 'rank-jump', top: rank };
   }
   private boundaryLoading(root: HTMLElement, viewport: { top: number; bottom: number }): boolean {
@@ -700,13 +734,18 @@ export class DomAdapter implements NavigationAdapter {
     if (this.store.context !== context) throw new Error('Conversation changed');
     if (targetId === null && this.collection) direction = 'older';
     const root = this.scroller(this.nodes.values().next().value);
+    const knownDirection = targetId === null ? null : this.directionHint(targetId, root);
+    direction = knownDirection ?? direction;
     const window = this.frontier(root), edge = direction === 'older' ? window[0] : window.at(-1);
     const signature = (items: typeof window) => items.flatMap(item => item.ids).join('|');
     const beforeSignature = signature(window), before = new Set(this.store.entries.map(e => e.id));
     const beforeWindow = new Set(window.flatMap(item => item.ids));
-    const gap = targetId === null ? null : this.mountedGap(root, targetId);
+    const beforeMounted = this.store.mounted;
+    const candidateGap = targetId === null ? null : this.mountedGap(root, targetId);
+    const gap = candidateGap && (!knownDirection || (candidateGap.top < root.scrollTop ? 'older' : 'newer') === knownDirection)
+      ? candidateGap : null;
     const previousGap = this.lastGap;
-    const jump = this.planJump(root, targetId, window, direction, !!gap);
+    const jump = this.planJump(root, targetId, window, direction, !!gap, knownDirection);
     const gapJump = gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
       gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2);
     const phase: LoadReport['phase'] = jump !== null ? 'jump' : targetId === null && this.collection ? 'head' : 'scan';
@@ -804,15 +843,19 @@ export class DomAdapter implements NavigationAdapter {
           const advanced = !!boundary && currentRoot === root &&
             boundary.ids.every(id => !beforeWindow.has(id)) && current.some(item => item.ids.some(id => beforeWindow.has(id)));
           const quiet = now - changedSince;
-          if (current.length && (advanced && quiet >= 50 ||
+          // The nearest window can switch to already-mounted pinned turns.
+          // A probe only advances when the renderer supplies a new prompt.
+          const newMount = jump !== null && [...this.store.mounted].some(id => !beforeMounted.has(id) && this.store.canSeek(id));
+          if (current.length && (jump === null || newMount) && (advanced && quiet >= 50 ||
             (added > 0 || currentSignature !== beforeSignature) && elapsed >= 320 && quiet >= 160)) {
             this.lastLoadReport.added += added;
             finish(true); return;
           }
           // Some renderers only mount at the live edge. If a measured probe
           // leaves that same window in place, resume from the original anchor.
-          if (jump !== null && elapsed >= 900 && currentRoot === root && currentSignature === beforeSignature &&
-            root.scrollHeight === attempt.heightBefore && Math.abs(root.scrollTop - jump.top) < 2) {
+          if (jump !== null && elapsed >= 900 && currentRoot === root && !newMount &&
+            root.scrollHeight === attempt.heightBefore &&
+            Math.abs(root.scrollTop - clampScrollTop(root, attempt.requested)) < 2) {
             if (jump.method === 'rank-jump') this.rankProbe = 'done';
             this.scrollConversation(root, attempt.before);
             finish(false); return;
@@ -860,5 +903,5 @@ export class DomAdapter implements NavigationAdapter {
   clearHighlight(): void { this.highlightCleanup?.(); }
   setReturnWitness(position: Position | null): void { this.returnWitness = position; }
   clearReturnWitness(): void { this.returnWitness = null; }
-  dispose(): void { this.clearHighlight(); this.clearReturnWitness(); this.nodes.clear(); this.geometry.reset(); this.adjacent.clear(); this.collection = null; }
+  dispose(): void { this.clearHighlight(); this.clearReturnWitness(); this.nodes.clear(); this.geometry.reset(); this.adjacent.clear(); this.answerPrompts.clear(); this.collection = null; }
 }
