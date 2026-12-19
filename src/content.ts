@@ -5,7 +5,6 @@ import { supported, BUILD_REVISION } from './config';
 import { styles } from './styles';
 import { cancelsNavigation } from './interaction';
 import { conversationContext, PersistentIndex, runtimeIndexBackend } from './persistence';
-import { NATIVE_MOUNT_WAIT, nativeArrival, nativeMessageId, textVersion, validNativeJump, type NativeJump } from './native-navigation';
 type Instance = { show(): void; dispose(): void };
 const world = globalThis as typeof globalThis & { __chatgptToc?: Instance };
 const RAIL_LIMIT = 20;
@@ -17,7 +16,7 @@ function start(): Instance {
   let alive = true, expanded = false, query = '', railKey = '', navigationToken = 0, uiRevision = 0;
   let targetWitness: { id: string; text: string } | null = null;
   let locatedPrompt: string | null = null, clearing = false;
-  let currentPrompt: string | undefined, listGeneration = 0, listQuery = '';
+  let currentPrompt: string | undefined, listGeneration = 0, listQuery = '', listContext = '';
   let renderedEntries: typeof store.entries = [], renderedQuarantine: typeof store.quarantine = [];
   let railEntries: typeof store.entries = [], renderedRail: typeof store.entries = [], railStart = 0;
   const listButtons = new Map<string, HTMLButtonElement>(), railButtons = new Map<string, HTMLButtonElement>();
@@ -25,7 +24,6 @@ function start(): Instance {
   let listBuilt = false, listFrame: number | undefined, currentFrame: number | undefined;
   let returnPosition: Position | null = null, returnEpoch = -1, refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let navigationPending = false, operation: AbortController | null = null;
-  let waitingForNative = false, nativeResult: string | null = null, nativeMiss: { context: string; id: string } | null = null;
   let collecting = false, collectionStart = 0, collectionSettings = DEFAULT_SETTINGS;
   const events = new AbortController();
   const store = new IndexStore();
@@ -99,7 +97,7 @@ function start(): Instance {
     diagnosis.textContent = JSON.stringify({ version: browser.runtime.getManifest().version, revision: BUILD_REVISION, collected: store.entries.length,
       observed: store.retainedCount, mounted: store.mounted.size, quarantined: store.quarantine.reduce((n, g) => n + g.entries.length, 0),
       limitReason: store.limitReason, quarantineReasons: [...new Set(store.quarantine.map(group => group.reason))],
-      navigation: { ...adapter.diagnostic(), stopReason: navigator.lastStopReason, native: nativeResult }, observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
+      navigation: { ...adapter.diagnostic(), stopReason: navigator.lastStopReason, mode: 'in-page' }, observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
   }); diagnose.id = 'toc-diagnose';
   footer.append(earlier, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
   const hint = make('div', 'hint', 'Shift＋O 開啟 · Esc 收合');
@@ -156,10 +154,6 @@ function start(): Instance {
   browser.runtime.onMessage.addListener(runtimeListener);
   function cancel(): void {
     targetWitness = null; navigationToken++; navigationPending = false; operation?.abort(); operation = null;
-    if (waitingForNative) {
-      waitingForNative = false; nativeResult = 'cancelled';
-      if (alive) showNavigation('cancelled');
-    }
     navigator.cancel();
   }
   function setExpanded(value: boolean, focus = true, persist = true): void {
@@ -230,7 +224,12 @@ function start(): Instance {
       renderedEntries.length !== store.entries.length || store.entries.some((e, i) => e !== renderedEntries[i]) ||
       renderedQuarantine.length !== store.quarantine.length || store.quarantine.some((g, i) => g !== renderedQuarantine[i]);
     if (expanded && changed) {
-      listBuilt = true; listQuery = query;
+      const previousTop = listContext === store.context && listQuery === query ? list.scrollTop : 0;
+      const edge = list.getBoundingClientRect().top;
+      const first = previousTop ? [...listButtons.values()].find(row => row.getBoundingClientRect().bottom > edge) : undefined;
+      const anchor = first?.dataset.entryId;
+      const offset = first ? first.getBoundingClientRect().top - edge : 0;
+      listBuilt = true; listQuery = query; listContext = store.context;
       renderedEntries = [...store.entries]; renderedQuarantine = [...store.quarantine];
       const entries = store.search(query);
       const generation = ++listGeneration;
@@ -253,7 +252,7 @@ function start(): Instance {
       if (archived.length) rows.push(() => make('li', 'empty', '身分未核對的舊紀錄 · 僅供搜尋'));
       for (const entry of archived) rows.push(() => { const row = make('li', 'archived'); row.textContent = entry.text.slice(0, 180); row.title = entry.text; return row; });
       if (!entries.length && !archived.length) rows.push(() => make('li', 'empty', query ? '沒有符合的已觀察提問。' : '尚未辨識到提問；可捲動對話讓網站掛載訊息。'));
-      let cursor = 0;
+      let cursor = 0, restoring = true;
       const appendBatch = () => {
         listFrame = undefined;
         if (!alive || generation !== listGeneration) return;
@@ -261,6 +260,11 @@ function start(): Instance {
         const until = Math.min(rows.length, cursor + 60);
         while (cursor < until) fragment.append(rows[cursor++]());
         list.append(fragment);
+        if (restoring) {
+          const row = anchor && listButtons.get(anchor);
+          list.scrollTop = row ? list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - offset : previousTop;
+          restoring = !!anchor && !row && cursor < rows.length;
+        }
         if (focused && expanded) listButtons.get(focused)?.focus({ preventScroll: true });
         if (cursor < rows.length) listFrame = requestAnimationFrame(appendBatch);
         list.setAttribute('aria-busy', String(cursor < rows.length));
@@ -341,102 +345,6 @@ function start(): Instance {
     if (store.context === location.origin + location.pathname && adapter.readRemoved(records).length) collect(undefined, records);
     if (refreshTimer === undefined) refreshTimer = setTimeout(() => { refreshTimer = undefined; collect(); render(); }, 120);
   }
-  function canReloadConversation(): boolean {
-    if (document.querySelector('[data-testid="stop-button"]')) return false;
-    const draft = document.querySelector<HTMLElement>(composer);
-    const draftText = draft instanceof HTMLTextAreaElement ? draft.value : draft?.textContent;
-    if (draftText?.trim()) return false;
-    const form = draft?.closest('form');
-    if (form?.querySelector('[data-testid="send-button"]:not(:disabled), [data-testid*="attachment"], [data-testid*="file-chip"]')) return false;
-    return ![...document.querySelectorAll<HTMLElement>(editInput)].some(editor =>
-      editor !== draft && editor.getClientRects().length > 0 && editor.closest(editScope));
-  }
-  async function openNativeJump(jump: NativeJump, signal: AbortSignal): Promise<boolean> {
-    waitingForNative = true; nativeResult = 'opening';
-    const anchor = adapter.nearestVisiblePrompt();
-    const direction = anchor ? store.seekDirection(jump.id, [anchor]) : null;
-    const motion = direction && directionLabel[direction];
-    showNavigation('loading', motion ? `${motion.arrow} 正在用 ChatGPT 原生定位${motion.word}跳轉…` : '正在用 ChatGPT 原生定位跳到指定提問…',
-      motion ? `${motion.arrow} 直跳` : '直接跳轉');
-    if (direction) markers.dataset.direction = direction;
-    let requested = false, opening = false;
-    try {
-      await persistence.flush();
-      if (signal.aborted || !canReloadConversation()) return false;
-      requested = true;
-      const prepared = await browser.runtime.sendMessage({ kind: 'native:prepare', jump });
-      if (prepared !== true || signal.aborted || conversationContext(location.href) !== jump.context ||
-        !canReloadConversation() || adapter.mounted(jump.id)) return false;
-      const address = new URL(jump.context);
-      address.searchParams.set('messageId', jump.messageId);
-      observation.note('plugin-native-jump', jump.id);
-      location.assign(address.href);
-      opening = true;
-      return true;
-    } catch { return false; }
-    finally {
-      if (requested && !opening) void browser.runtime.sendMessage({ kind: 'native:discard', context: jump.context, requestId: jump.requestId }).catch(() => {});
-    }
-  }
-  async function resumeNativeJump(): Promise<void> {
-    const context = conversationContext(location.href);
-    if (!context) return;
-    // ChatGPT can remove messageId with replaceState before document_idle.
-    const initialURL = performance.getEntriesByType('navigation')[0]?.name;
-    const messageId = nativeArrival(context, location.href, initialURL);
-    if (!messageId) return;
-    const request = navigationRequest, startUi = uiRevision;
-    const jump: unknown = await browser.runtime.sendMessage({ kind: 'native:take', context, messageId }).catch(() => undefined);
-    if (!validNativeJump(jump) || jump.context !== context || jump.messageId !== messageId) return;
-    await pendingRestore;
-    if (!alive || clearing || navigationRequest !== request || store.context !== context || conversationContext(location.href) !== context) return;
-    cancel(); const token = ++navigationToken, epoch = store.epoch;
-    operation = new AbortController(); navigationPending = true; waitingForNative = true; nativeResult = 'verifying';
-    const signal = operation.signal;
-    showNavigation('loading', '正在核對 ChatGPT 跳轉後的訊息…', '核對訊息');
-    if (uiRevision === startUi) { uiRevision++; setExpanded(jump.expanded, false, false); }
-    returnPosition = jump.position; returnEpoch = epoch; adapter.setReturnWitness(jump.position);
-    render();
-    const live = () => alive && !signal.aborted && token === navigationToken && epoch === store.epoch &&
-      conversationContext(location.href) === context;
-    const deadline = performance.now() + NATIVE_MOUNT_WAIT;
-    let target: { id: string; text: string } | undefined, mismatch = false;
-    while (live() && performance.now() < deadline) {
-      refresh();
-      if (!live()) return;
-      const mounted = store.entries.filter(entry => nativeMessageId(entry.id) === messageId && adapter.mounted(entry.id));
-      const entry = mounted.length === 1 ? mounted[0] : undefined;
-      if (entry && adapter.canLocate(entry.id)) {
-        if (await textVersion(entry.text) === jump.version && live()) { target = entry; break; }
-        mismatch = true;
-      } else if (mounted.length > 1) mismatch = true;
-      await new Promise<void>(resolve => setTimeout(resolve, 100));
-    }
-    if (!live()) return;
-    waitingForNative = false;
-    if (!target) {
-      nativeMiss = { context, id: messageId };
-      const cached = store.entries.find(entry => entry.id === jump.id && store.canSeek(entry.id));
-      if (!mismatch && cached && await textVersion(cached.text) === jump.version) target = cached;
-      if (!live()) return;
-      nativeResult = target ? 'fallback' : mismatch ? 'mismatch' : 'unverified';
-    }
-    if (!target) {
-      navigationPending = false;
-      showNavigation('not-found', mismatch ? '跳轉後的正文與原目錄不符，請重新點選提問。' : 'ChatGPT 尚未掛載指定提問，請重試。');
-      return;
-    }
-    adapter.begin();
-    targetWitness = target;
-    const result = await navigator.run(target.id);
-    if (!live()) return;
-    navigationPending = false; targetWitness = null;
-    if (result === 'located') {
-      locatedPrompt = target.id;
-      if (nativeResult === 'verifying') nativeResult = 'located';
-    } else if (nativeResult === 'verifying') nativeResult = 'unverified';
-    updateCurrent();
-  }
   async function navigate(id: string | null): Promise<void> {
     if (!alive || clearing) return;
     observation.note(id === null ? 'collect-request' : 'navigate-request', id ?? undefined);
@@ -470,16 +378,6 @@ function start(): Instance {
     delete host.dataset.restored;
     adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined);
     targetWitness = entry ? { id: entry.id, text: entry.text } : null;
-    nativeResult = null;
-    const messageId = entry?.stable ? nativeMessageId(entry.id) : null;
-    if (entry && messageId && conversationContext(context) === context && canReloadConversation() &&
-      (nativeMiss?.context !== context || nativeMiss.id !== messageId) && adapter.prefersNativeJump(entry.id)) {
-      const signal = operation.signal, version = await textVersion(entry.text);
-      if (!alive || signal.aborted || token !== navigationToken || epoch !== store.epoch) return;
-      if (await openNativeJump({ context, id: entry.id, messageId, requestId: crypto.randomUUID(), version, position, expanded }, signal)) return;
-      if (!alive || signal.aborted || token !== navigationToken || epoch !== store.epoch) return;
-      waitingForNative = false; nativeResult = 'fallback';
-    }
     const result = await navigator.run(id, id === null ? collectionSettings.collectionMinutes * 60_000 : undefined, entry?.stable === false);
     if (!alive || token !== navigationToken) return;
     navigationPending = false;
@@ -647,7 +545,6 @@ function start(): Instance {
   }
   panel.hidden = true; back.disabled = true; stop.hidden = true; status.textContent = labels.idle; toggle.setAttribute('aria-expanded', 'false');
   refresh();
-  void resumeNativeJump();
   void browser.runtime.sendMessage({ kind: 'settings:get' }).then((value: unknown) => { if (alive && uiRevision === 0) setExpanded(validSettings(value) ? value.expanded : DEFAULT_SETTINGS.expanded, false, false); }).catch(() => {});
   return { show: () => setExpanded(true), dispose };
 }

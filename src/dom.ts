@@ -540,13 +540,6 @@ export class DomAdapter implements NavigationAdapter {
     const reference = this.readingReference(id, this.scroller(this.nodes.values().next().value));
     return reference ? Math.abs(reference.offset) : null;
   }
-  prefersNativeJump(id: string): boolean {
-    if (this.mounted(id)) return false;
-    const root = this.scroller(this.nodes.values().next().value), distance = this.distanceTo(id);
-    if (distance === null ? this.store.entries.length < 8 || root.scrollHeight < root.clientHeight * 8 : distance < 8) return false;
-    return this.messageAnchor(root, id, this.frontier(root)) === null && !this.mountedGap(root, id) &&
-      this.measuredJump(root, id, this.direction(id)) === null;
-  }
   private readingReference(id: string, root: HTMLElement): { anchor: string; offset: number } | null {
     const targetId = this.returnWitness?.id === id ? this.returnWitness.anchorId ?? id : id;
     const viewport = this.viewport(root);
@@ -661,7 +654,7 @@ export class DomAdapter implements NavigationAdapter {
     return Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
   }
   private rankJump(root: HTMLElement, id: string, window: MountedWindow, knownDirection: Direction | null): number | null {
-    if (this.triedMeasuredJump || this.triedMessageAnchor || this.rankProbe === 'done') return null;
+    if (this.triedMessageAnchor || this.rankProbe === 'done') return null;
     const segment = this.store.segments.find(part => part.ordered && part.ids.includes(id));
     if (!segment || segment.ids.length < 8) return null;
     const viewport = this.viewport(root);
@@ -671,12 +664,17 @@ export class DomAdapter implements NavigationAdapter {
     })) return null;
     const { scrollHeight: extent, clientHeight: height, clientWidth: width } = root;
     const probe = this.rankProbe ?? { root, extent, width, height, samples: new Map<string, number>(), requests: [] };
-    if (probe.root !== root || probe.width !== width || probe.height !== height || Math.abs(probe.extent - extent) > height / 4) {
+    if (probe.root !== root || probe.width !== width || probe.height !== height) {
       this.rankProbe = 'done';
       return null;
     }
+    // Remeasure after a virtual resize without resetting the retry budget.
+    if (Math.abs(probe.extent - extent) > height / 4) {
+      probe.samples.clear();
+      probe.extent = extent;
+    }
     this.rankProbe = probe;
-    if (probe.requests.length >= 3) return null;
+    if (probe.requests.length >= 5) return null;
     const ranks = new Map(segment.ids.map((promptId, rank) => [promptId, rank]));
     const target = ranks.get(id)!;
     const currentRanks: number[] = [];
@@ -846,7 +844,7 @@ export class DomAdapter implements NavigationAdapter {
           // The nearest window can switch to already-mounted pinned turns.
           // A probe only advances when the renderer supplies a new prompt.
           const newMount = jump !== null && [...this.store.mounted].some(id => !beforeMounted.has(id) && this.store.canSeek(id));
-          if (current.length && (jump === null || newMount) && (advanced && quiet >= 50 ||
+          if (current.length && (jump === null || newMount) && (advanced && quiet >= 50 || newMount && currentSignature !== beforeSignature && quiet >= 65 ||
             (added > 0 || currentSignature !== beforeSignature) && elapsed >= 320 && quiet >= 160)) {
             this.lastLoadReport.added += added;
             finish(true); return;
@@ -856,7 +854,7 @@ export class DomAdapter implements NavigationAdapter {
           if (jump !== null && elapsed >= 900 && currentRoot === root && !newMount &&
             root.scrollHeight === attempt.heightBefore &&
             Math.abs(root.scrollTop - clampScrollTop(root, attempt.requested)) < 2) {
-            if (jump.method === 'rank-jump') this.rankProbe = 'done';
+            this.rankProbe = 'done';
             this.scrollConversation(root, attempt.before);
             finish(false); return;
           }
