@@ -15,11 +15,13 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
       <script>
       const ids = ${JSON.stringify(messageIds)}, root = document.querySelector('main'), turns = root.firstElementChild;
       const mode = ${JSON.stringify(mode)};
-      const initial = ids.length - 1;
+      const initial = mode === 'short-down' ? 0 : ids.length - 1;
       const nodes = new Map();
       window.landings = [];
       if (mode === 'near') root.style.height = '1051px';
-      const y = i => mode === 'multi' && i < 80 ? Math.round(12.5 * i * i) :
+      const y = i => mode === 'short-down' && i >= 24 && i <= 36 ? 33500 + (i - 32) * 400 :
+        mode === 'short' && i >= 28 && i <= 40 ? 30300 + (i - 32) * 400 :
+        mode === 'multi' && i < 80 ? Math.round(12.5 * i * i) :
         mode === 'near' && i < 70 ? i * 960 : mode === 'resize' && i < 70 ? i * 800 : i * 1000;
       function mount(rank) {
         if (mode === 'resize' && rank < 80) turns.style.height = '97000px';
@@ -96,7 +98,7 @@ try {
   await driver.get(optionsUrl);
   await wait(() => js("return browser.scripting.getRegisteredContentScripts({ids:['chatgpt-toc']}).then(rows => rows.length === 1);"), 'fixture registration');
   const entries = messageIds.map((_, i) => ({ id: rowId(i), text: 'Local prompt ' + i, stable: true }));
-  const records = ['native', 'draft', 'resize', 'changed', 'near', 'evict', 'multi'].map(mode => ({
+  const records = ['native', 'draft', 'resize', 'changed', 'near', 'evict', 'multi', 'short', 'short-down'].map(mode => ({
     touched: 1, state: {
       version: 1, context: page(mode), branch: null, entries,
       segments: [{ ids: entries.map(entry => entry.id), ordered: true }], quarantine: [], limitReason: null,
@@ -104,7 +106,7 @@ try {
   }));
   await js("return browser.storage.local.set({'toc-index-v1': {version: 1, records: arguments[0]}});", records);
 
-  for (const [mode, target] of [['near', 24], ['evict', 3], ['multi', 32]]) {
+  for (const [mode, target] of [['short-down', 32], ['short', 32], ['near', 24], ['evict', 3], ['multi', 32]]) {
     await open(mode);
     await js('window.landings = []');
     await navigate(target);
@@ -113,6 +115,8 @@ try {
     const pauses = landings.slice(1).map(([,time], i) => time - landings[i][1]);
     const { timings } = await diagnostic();
     console.log(mode, landings, pauses, timings);
+    if (mode === 'short-down') assert.ok(landings.every(([rank]) => rank <= target), 'must not overshoot downward');
+    if (mode === 'short') assert.ok(landings.every(([rank]) => rank >= target), 'nearby short answers must not be skipped');
     assert.ok(pauses.length && Math.max(...pauses) < 700);
     assert.equal(timings.at(-1).outcome, 'stable');
     if (mode === 'multi') {

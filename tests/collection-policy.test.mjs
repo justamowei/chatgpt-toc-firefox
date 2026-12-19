@@ -89,6 +89,25 @@ test('COLLECTION-09: stopping during a delayed mount prevents later success/stat
   assert.deepEqual(states, before); assert.equal(calls, 1); assert.equal(nav.lastStopReason, 'cancelled');
 });
 
+test('a single collection timeout releases the old batch and retries within the total budget', async () => {
+  const signals = [];
+  let finished = false;
+  const nav = new Navigator({
+    get collectionFinished() { return finished; },
+    load: async (_, signal) => {
+      signals.push(signal);
+      if (signals.length === 1) return new Promise(() => {});
+      assert.equal(signals[0].aborted, true);
+      assert.equal(signal.aborted, false);
+      finished = true;
+      return true;
+    },
+  }, () => {}, { ...limits, batchMs: 30, collectionTotalMs: 500 });
+  assert.equal(await nav.run(null), 'idle');
+  assert.equal(nav.lastStopReason, 'boundary');
+  assert.equal(signals.length, 2);
+});
+
 test('COLLECTION-10: batched locatable IDs match exact per-ID checks using one turn read', () => {
   const previousLocation = globalThis.location;
   globalThis.location = { origin: 'https://chatgpt.com', pathname: '/c/test' };

@@ -137,6 +137,19 @@ try {
   if (!baseline) assert.match((await state()).status, /保留本頁已收錄的 84 則/);
 
   await js('window.testTail();');
+  if (!baseline) {
+    await wait(async () => (await state()).top === 83000, 'tail before resuming');
+    const resumeStart = Date.now();
+    await click('#toc-earlier');
+    await wait(async () => (await state()).top === 0, 'resume through already collected prompts');
+    const resumed = (await diagnostic()).navigation;
+    assert.ok(resumed.timings.some(t => t.outcome === 'resumed'));
+    assert.ok(resumed.load.steps <= 5);
+    assert.deepEqual((await state()).ids, expected);
+    console.log(JSON.stringify({ phase: 'resume', elapsedMs: Date.now() - resumeStart, steps: resumed.load.steps }));
+    await click('#toc-stop');
+    await js('window.testTail();');
+  }
   const warm = await locate('prompt-3');
   if (!baseline) {
     assert.equal(warm.highlight, 'prompt-3', warm.status);

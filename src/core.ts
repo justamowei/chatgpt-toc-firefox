@@ -641,9 +641,11 @@ export class Navigator {
         const remaining = totalMs - (performance.now() - started);
         const timeout = Math.min(this.limits.batchMs, remaining);
         activeDeadline = remaining <= this.limits.batchMs ? 'time-limit' : 'batch-timeout';
-        const progressed = await boundedLoad(
-          () => this.adapter.load(id === null ? 'older' : this.adapter.direction(id), controller.signal, timeout, id), controller, timeout,
-        );
+        const progressed = id === null && remaining > this.limits.batchMs
+          ? await this.collectBatch(controller.signal, timeout)
+          : await boundedLoad(
+            () => this.adapter.load(id === null ? 'older' : this.adapter.direction(id), controller.signal, timeout, id), controller, timeout,
+          );
         if (!live()) return generation === this.generation ? this.finish('timed-out', generation, timeoutReason()) : 'cancelled';
         stalls = progressed ? 0 : stalls + 1;
         // A new closest position in confirmed order earns another step. Revisits
@@ -662,6 +664,22 @@ export class Navigator {
       clearTimeout(totalTimer);
       controller.abort();
       if (generation === this.generation) this.controller = null;
+    }
+  }
+  // A delayed render (or throttled tab) may outlast one batch. Abort just
+  // that attempt. The parent still owns cancellation and the total deadline.
+  private async collectBatch(parent: AbortSignal, timeout: number): Promise<boolean> {
+    const batch = new AbortController();
+    const cancel = () => batch.abort();
+    parent.addEventListener('abort', cancel, { once: true });
+    try {
+      return await boundedLoad(() => this.adapter.load('older', batch.signal, timeout, null), batch, timeout);
+    } catch (error) {
+      if (error instanceof DeadlineError && !parent.aborted) return false;
+      throw error;
+    } finally {
+      parent.removeEventListener('abort', cancel);
+      batch.abort();
     }
   }
   private finish(state: NavState, generation: number, reason: NavStopReason): NavState {

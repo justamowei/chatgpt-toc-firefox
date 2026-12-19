@@ -718,7 +718,26 @@ export class DomAdapter implements NavigationAdapter {
     });
     const estimated = estimateRankTop(target, segment.ids.length, extent, samples);
     if (estimated === null) return null;
-    const top = Math.max(0, Math.min(estimated, extent - height));
+    // A global average can sail over several short replies near the target.
+    // Limit the final approach to the spacing of live consecutive prompts.
+    let approach = estimated;
+    if (knownDirection && probe.requests.length) {
+      const sign = knownDirection === 'older' ? -1 : 1;
+      const edgeRank = sign < 0 ? Math.min(...currentRanks) : Math.max(...currentRanks);
+      const remaining = (target - edgeRank) * sign;
+      if (remaining > 0 && remaining <= 4) {
+        const edgeTop = probe.samples.get(segment.ids[edgeRank])!;
+        const spans = [1, 2].flatMap(index => {
+          const rank = edgeRank - sign * index;
+          if (!currentRanks.includes(rank) || !currentRanks.includes(rank + sign)) return [];
+          const spacing = (probe.samples.get(segment.ids[rank + sign])! - probe.samples.get(segment.ids[rank])!) * sign;
+          return spacing > 0 ? [spacing] : [];
+        });
+        const limit = remaining * (spans.length ? Math.min(...spans) : height);
+        if ((estimated - edgeTop) * sign > limit) approach = edgeTop + sign * limit;
+      }
+    }
+    const top = Math.max(0, Math.min(approach, extent - height));
     const delta = top - root.scrollTop;
     // After a long jump, a near miss can be less than a screen away.
     // Correct it immediately instead of waiting for the edge nudge timer.
@@ -727,6 +746,23 @@ export class DomAdapter implements NavigationAdapter {
       probe.requests.some(previous => Math.abs(previous - top) < Math.min(minMove, height / 2))) return null;
     probe.requests.push(top);
     return top;
+  }
+  private collectedRun(root: HTMLElement, window: MountedWindow): { top: number; id: string } | null {
+    // Only bridge spans measured on this page with every adjacent pair seen
+    // together. Restored directory order alone cannot establish coverage.
+    if (!this.collection || this.triedMeasuredJump || !this.store.ordered || root !== this.geometryRoot) return null;
+    const anchor = window.flatMap(row => row.ids).find(id => this.store.mounted.has(id) && this.mounted(id));
+    if (!anchor) return null;
+    const ids = this.store.entries.map(entry => entry.id);
+    const end = ids.indexOf(anchor);
+    let start = end;
+    while (start > 0 && this.adjacent.get(ids[start - 1]) === ids[start] && this.store.canSeek(ids[start - 1])) start--;
+    if (end - start < 6) return null;
+    // Leave a two-prompt overlap before the unverified part of the directory.
+    const id = ids[start + 2];
+    const y = root.scrollTop + this.nodes.get(anchor)!.getBoundingClientRect().top - this.viewport(root).top;
+    const top = this.geometry.estimate(id, [{ id: anchor, y }], ids, root.clientWidth);
+    return top !== null && top >= 0 && root.scrollTop - top > 2 * root.clientHeight ? { top, id } : null;
   }
   private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction,
     hasGap: boolean, knownDirection: Direction | null): Jump | null {
@@ -773,7 +809,9 @@ export class DomAdapter implements NavigationAdapter {
     const gap = candidateGap && (!knownDirection || (candidateGap.top < root.scrollTop ? 'older' : 'newer') === knownDirection)
       ? candidateGap : null;
     const previousGap = this.lastGap;
-    const jump = this.planJump(root, targetId, window, direction, !!gap, knownDirection);
+    const resume = targetId === null ? this.collectedRun(root, window) : null;
+    const jump: Jump | null = resume ? { method: 'measured-jump', top: resume.top }
+      : this.planJump(root, targetId, window, direction, !!gap, knownDirection);
     const gapJump = gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
       gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2);
     const phase: LoadReport['phase'] = jump !== null ? 'jump' : targetId === null && this.collection ? 'head' : 'scan';
@@ -842,10 +880,10 @@ export class DomAdapter implements NavigationAdapter {
         let changedSince = started, last = beforeSignature;
         const finish = (progress: boolean, outcome = progress ? 'advanced' : 'stalled') => {
           if (finished) return; finished = true; clearTimeout(timer); signal.removeEventListener('abort', aborted);
-          if (targetId !== null && this.lastAttempt === attempt) this.recordTiming(attempt.method, started, outcome);
+          if (this.lastAttempt === attempt) this.recordTiming(attempt.method, started, outcome);
           resolve(progress);
         };
-        const aborted = () => finish(false);
+        const aborted = () => finish(false, 'aborted');
         const poll = () => {
           if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) { finish(false); return; }
           this.refresh(direction);
@@ -867,11 +905,32 @@ export class DomAdapter implements NavigationAdapter {
             geometry: [currentRoot.scrollHeight, currentRoot.clientHeight, currentRoot.clientWidth, currentRoot.scrollTop,
               viewport.top, viewport.bottom, rect?.top ?? NaN, rect?.bottom ?? NaN] });
           if (boundaryStatus) attempt.boundary = { ...boundaryStatus, stableMs: Math.round(boundaryStatus.stableMs) };
+          if (resume) {
+            if (!loading && current.some(row => row.ids.includes(resume.id)) && this.canLocate(resume.id)) {
+              this.lastLoadReport.added += added;
+              finish(true, 'resumed'); return;
+            }
+            // A stale height estimate or an edge-only renderer cannot prove
+            // continuity. Rejoin the starting window and scan normally.
+            if (elapsed >= Math.min(900, timeout - 200)) {
+              if (root === currentRoot) this.scrollConversation(root, attempt.before);
+              finish(false, 'resume-miss'); return;
+            }
+            schedulePoll(48); return;
+          }
           if (targetId !== null && this.mounted(targetId)) { this.lastLoadReport.added += added; finish(true, 'mounted'); return; }
           // An overlapping window with a new leading edge is enough to
           // continue walking after a second sample confirms the same IDs.
           const advanced = !!boundary && currentRoot === root &&
             boundary.ids.every(id => !beforeWindow.has(id)) && current.some(item => item.ids.some(id => beforeWindow.has(id)));
+          // The collector can immediately consume an overlapping, newly
+          // parsed prompt block. A spacer, pinned tail or loader is insufficient.
+          if (collection && advanced && !loading && current.some(item => item.ids.some(id =>
+            beforeMounted.has(id) && this.store.mounted.has(id))) &&
+            current[0].ids.some(id => !beforeMounted.has(id) && this.store.mounted.has(id) && this.store.canSeek(id))) {
+            this.lastLoadReport.added += added;
+            finish(true, 'overlap'); return;
+          }
           const quiet = now - changedSince;
           // The nearest window can switch to already-mounted pinned turns.
           // A probe only advances when the renderer supplies a new prompt.
@@ -899,13 +958,15 @@ export class DomAdapter implements NavigationAdapter {
           }
           // Continue through slow mounts. The configured collection wait
           // applies after the loaded boundary remains quiet.
-          const nudgeDue = collection ? !physical && currentRoot.scrollTop > 2 && elapsed - lastNudgeAt >= 640
+          const nudgeDue = collection ? !physical && !loading && currentRoot.scrollTop > 2 &&
+            elapsed - lastNudgeAt >= (!movesTowardTarget && !nudged ? 150 : 640)
             : !nudged && elapsed >= (knownDirection && !movesTowardTarget ? 120 : 640);
           if (jump === null && !gap && currentSignature === beforeSignature && boundary?.node.isConnected && rect && nudgeDue) {
             nudged = true; lastNudgeAt = elapsed;
             // Once anchored, continue from the current position; never re-align the
             // same shell between batches.
-            const step = Math.max(80, currentRoot.clientHeight * .45);
+            const nearTarget = targetId !== null && (this.distanceTo(targetId) ?? Infinity) <= 2;
+            const step = nearTarget ? Math.min(120, currentRoot.clientHeight * .2) : Math.max(80, currentRoot.clientHeight * .45);
             const top = direction === 'older' ? (physical ? -step : currentRoot.scrollTop - step)
               : currentRoot.scrollTop + Math.max(0, rect.bottom - viewport.bottom) + step;
             this.observe?.('plugin-nudge-' + direction);
