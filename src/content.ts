@@ -206,7 +206,9 @@ function start(): Instance {
     if (markCursor.hidden === active) markCursor.hidden = !active;
   }
   function render(): void {
-    if (!alive) return;
+    // Keep indexing while hidden. Rebuild the directory once on return instead
+    // of restarting a frame-batched list on every background mount.
+    if (!alive || (document.hidden && navigationPending)) return;
     scope.textContent = `本頁已看過 ${store.entries.length} 則 · 目前掛載 ${store.mounted.size} 則。歷史尚未完整；${store.branchConfidence === 'unverified' ? '當前分支未完整核對；' : ''}搜尋涵蓋已觀察資料。` +
       (store.recoveredIds.size ? '已沿用保存的目錄排序。' : '') +
       (store.quarantine.length ? `另有 ${store.retainedCount - store.entries.length} 筆曾看過資料已隔離，僅供搜尋。` : '') +
@@ -451,6 +453,9 @@ function start(): Instance {
   window.addEventListener('pagehide', event => {
     if (event.persisted) { cancel(); void persistence.flush().catch(() => {}); }
     else dispose();
+  }, { signal: events.signal });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) render();
   }, { signal: events.signal });
   window.addEventListener('pageshow', () => { if (alive) refresh(); }, { signal: events.signal });
   document.addEventListener('scroll', event => {

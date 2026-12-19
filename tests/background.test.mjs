@@ -47,6 +47,18 @@ async function setup(initial = {}, granted = true) {
 }
 const state = context => { const store = new IndexStore(); store.merge({ context, branch: 'branch', entries: [{ id: 'a', text: 'local prompt', stable: true }] }); return store.exportState(); };
 
+test('navigation wake-ups only accept bounded delays from supported top-level content scripts', async () => {
+  const { send, page, options } = await setup();
+  const wait = { kind: 'navigation:wait', ms: 16 };
+  assert.equal(await send(wait), true);
+  for (const ms of [0, 15, 16.5, 241, NaN, '80']) assert.equal(send({ ...wait, ms }), undefined);
+  assert.equal(send({ ...wait, context: page.url }), undefined);
+  for (const sender of [options, { ...page, frameId: 1 }, { ...page, tab: { incognito: true } },
+    { ...page, id: 'different' }, { ...page, url: 'https://example.org/' }]) {
+    assert.equal(send(wait, sender), undefined);
+  }
+});
+
 test('manifest requires ChatGPT host permission and fresh install auto-registers without requesting in background', async () => {
   const manifest = JSON.parse(await readFile('manifests/firefox.json', 'utf8'));
   assert.deepEqual(manifest.host_permissions, ['https://chatgpt.com/*']); assert.equal(manifest.optional_host_permissions, undefined);

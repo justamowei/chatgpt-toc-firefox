@@ -703,11 +703,12 @@ async function boundedLoad<T>(load: () => Promise<T>, controller: AbortControlle
   } finally { clearTimeout(timer); if (aborted) signal.removeEventListener('abort', aborted); }
 }
 
-export type RuntimeMessage = { kind: 'settings:get' } | { kind: 'settings:set'; expanded: boolean } | { kind: 'auto:set'; enabled: boolean } | { kind: 'collection:set'; minutes: number; waitMinutes?: number } | { kind: 'options:open' } |
+export type RuntimeMessage = { kind: 'navigation:wait'; ms: number } | { kind: 'settings:get' } | { kind: 'settings:set'; expanded: boolean } | { kind: 'auto:set'; enabled: boolean } | { kind: 'collection:set'; minutes: number; waitMinutes?: number } | { kind: 'options:open' } |
   { kind: 'cache:get' | 'cache:clear-page'; context: string } | { kind: 'cache:set'; state: StoredIndex } | { kind: 'cache:clear' };
 export function validMessage(value: unknown): value is RuntimeMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>, keys = Object.keys(v);
+  if (v.kind === 'navigation:wait') return exactKeys(v, ['kind', 'ms']) && typeof v.ms === 'number' && Number.isInteger(v.ms) && v.ms >= 16 && v.ms <= 240;
   if (v.kind === 'settings:get' || v.kind === 'options:open' || v.kind === 'cache:clear') return keys.length === 1;
   if (v.kind === 'cache:get' || v.kind === 'cache:clear-page') return keys.length === 2 && typeof v.context === 'string' && v.context.length <= 2048;
   if (v.kind === 'cache:set') return keys.length === 2 && validStoredIndex(v.state);

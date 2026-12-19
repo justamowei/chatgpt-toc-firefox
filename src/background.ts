@@ -70,6 +70,7 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
   if (!validMessage(message)) return undefined;
   const page = contentSender(sender), options = optionsSender(sender);
   if (!page && !options) return undefined;
+  if (message.kind === 'navigation:wait' && page) return new Promise<boolean>(resolve => setTimeout(() => resolve(true), message.ms));
   if (message.kind === 'settings:get') return settings();
   if ((message.kind === 'cache:get' || message.kind === 'cache:clear-page') && page && sender.tab!.id !== undefined) {
     return (async () => {

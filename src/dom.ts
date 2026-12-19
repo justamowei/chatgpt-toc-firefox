@@ -13,9 +13,42 @@ const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][d
 const mountSelector = turnScopeSelector + ', [data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"]';
 const clampScrollTop = (root: HTMLElement, top: number): number => Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
 const promptText = (value: string): string => value.normalize('NFC').replace(/\s+/g, ' ').trim();
+// Hidden documents can delay even a 16ms mount check by seconds. Ask the
+// extension event page for a single wake-up, retaining a local fallback.
+// Neither the timer reply nor a visibility change proves progress.
+function scheduleNavigationCheck(callback: () => void, delay: number): () => void {
+  const due = performance.now() + delay;
+  let active = true;
+  const cancel = () => {
+    active = false;
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', reschedule);
+  };
+  const fire = () => {
+    if (!active) return;
+    cancel();
+    callback();
+  };
+  let timer = setTimeout(fire, delay);
+  function reschedule(): void {
+    const remaining = Math.max(0, Math.ceil(due - performance.now()));
+    if (!document.hidden) {
+      clearTimeout(timer);
+      timer = setTimeout(fire, remaining);
+      return;
+    }
+    const ms = Math.max(16, remaining);
+    void browser.runtime.sendMessage({ kind: 'navigation:wait', ms })
+      .then(reply => { if (reply === true) fire(); }).catch(() => {});
+  }
+  document.addEventListener('visibilitychange', reschedule);
+  if (document.hidden) reschedule();
+  return cancel;
+}
+
 export interface LoadReport { phase: 'scan' | 'jump' | 'head'; added: number; steps: number; }
 type Attempt = { method: string; before: number; requested: number; after: number; heightBefore: number; heightAfter: number; scrollEvents: number; replaced: boolean;
-  boundary?: BoundaryStatus };
+  scrollHint?: boolean; boundary?: BoundaryStatus };
 export class DomAdapter implements NavigationAdapter {
   nodes = new Map<string, HTMLElement>();
   private transient = new WeakMap<HTMLElement, string>();
@@ -46,10 +79,10 @@ export class DomAdapter implements NavigationAdapter {
   private collection: { waitMs: number; boundary: CollectionBoundaryWitness; lastRenderActivity: number; anchor?: { root: HTMLElement; signature: string } } | null = null;
   private lastAttempt: Attempt | null = null;
   private retriedEviction = false;
-  private timings: { method: string; ms: number; outcome: string }[] = [];
+  private timings: { hidden: boolean; method: string; ms: number; outcome: string }[] = [];
   private recordTiming(method: string, started: number, outcome: string): void {
     if (this.timings.length === 16) this.timings.shift();
-    this.timings.push({ method, ms: Math.round(performance.now() - started), outcome });
+    this.timings.push({ hidden: document.hidden, method, ms: Math.round(performance.now() - started), outcome });
   }
   private lastGap: { root: HTMLElement; older: string; newer: string; top: number } | null = null;
   lastLoadReport: LoadReport = { phase: 'scan', added: 0, steps: 0 };
@@ -456,7 +489,7 @@ export class DomAdapter implements NavigationAdapter {
     // identity across replacement nodes and wait for the resulting layout,
     // rather than declaring success while the first mounted window is visible.
     while (performance.now() - settleStarted < 6000) {
-      await new Promise<void>(resolve => setTimeout(resolve, 80));
+      await new Promise<void>(resolve => scheduleNavigationCheck(resolve, 80));
       if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
       this.refresh(); node = this.nodes.get(id);
       if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
@@ -536,7 +569,7 @@ export class DomAdapter implements NavigationAdapter {
     const started = performance.now();
     let stableSince = started, stableNode: HTMLElement | null = null, stableRoot: HTMLElement | null = null, stableTop = NaN;
     do {
-      await new Promise<void>(resolve => setTimeout(resolve, 80));
+      await new Promise<void>(resolve => scheduleNavigationCheck(resolve, 80));
       if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
       this.refresh();
       if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
@@ -820,7 +853,9 @@ export class DomAdapter implements NavigationAdapter {
     const attempt: Attempt = { method: jump?.method ?? (gap ? 'between-mounted-prompts' : edge ? 'mounted-edge-anchor' : 'wait-for-mounted-anchor'), before: root.scrollTop,
       requested: root.scrollTop, after: root.scrollTop, heightBefore: root.scrollHeight, heightAfter: root.scrollHeight, scrollEvents: 0, replaced: false };
     this.lastAttempt = attempt;
-    const observeScroll = () => { attempt.scrollEvents++; };
+    const observeScroll = (event: Event) => {
+      if (event.target === root || (event.target === document && root === document.scrollingElement)) attempt.scrollEvents++;
+    };
     const collection = targetId === null ? this.collection : null;
     const main = edge?.node.closest('main') ?? document.querySelector('main');
     let wakeOnMount: (() => void) | undefined;
@@ -844,8 +879,7 @@ export class DomAdapter implements NavigationAdapter {
     // every cosmetic mutation as rendering would make small jitter stall proof.
     if (main) renderObserver?.observe(main, { subtree: true, childList: true,
       ...(collection ? { characterData: true, attributes: true, attributeFilter: ['aria-busy', 'data-loading'] } : {}) });
-    // Ancestors can differ from the old inferred root. Events are diagnostic
-    // only; scroll pixels and events never prove a new mounted window.
+    // Only the active scroller's notifications matter. Progress still requires mounted rows.
     document.addEventListener('scroll', observeScroll, { capture: true, passive: true });
     try {
       const edgeRect = edge?.node.getBoundingClientRect(), startViewport = this.viewport(root);
@@ -876,10 +910,10 @@ export class DomAdapter implements NavigationAdapter {
       }
       return await new Promise<boolean>(resolve => {
         const started = performance.now();
-        let timer: ReturnType<typeof setTimeout>, pollDue = 0, nudged = false, finished = false, lastNudgeAt = 0;
+        let cancelPoll: (() => void) | undefined, pollDue = 0, nudged = false, finished = false, lastNudgeAt = 0;
         let changedSince = started, last = beforeSignature;
         const finish = (progress: boolean, outcome = progress ? 'advanced' : 'stalled') => {
-          if (finished) return; finished = true; clearTimeout(timer); signal.removeEventListener('abort', aborted);
+          if (finished) return; finished = true; cancelPoll?.(); signal.removeEventListener('abort', aborted);
           if (this.lastAttempt === attempt) this.recordTiming(attempt.method, started, outcome);
           resolve(progress);
         };
@@ -947,9 +981,20 @@ export class DomAdapter implements NavigationAdapter {
             this.lastLoadReport.added += added;
             finish(true); return;
           }
+          // Firefox can defer scroll delivery in hidden tabs until well after
+          // our next nudge. Notify the scroller once if the actual move landed
+          // but its listener has not received an event or rendered new rows.
+          if (document.hidden && elapsed >= 20 && !attempt.scrollHint && attempt.scrollEvents === 0 && currentRoot === root &&
+            root !== document.scrollingElement && root.isConnected && currentSignature === beforeSignature &&
+            Math.abs(attempt.before - root.scrollTop) >= 1 && Math.abs(clampScrollTop(root, attempt.requested) - root.scrollTop) < 2) {
+            attempt.scrollHint = true;
+            root.dispatchEvent(new Event('scroll'));
+            if (!finished) schedulePoll(16);
+            return;
+          }
           // Some renderers only mount at the live edge. If a measured probe
           // leaves that same window in place, resume from the original anchor.
-          if (jump !== null && elapsed >= 900 && currentRoot === root && !newMount &&
+          if (jump !== null && elapsed >= (document.hidden ? 1350 : 900) && currentRoot === root && !newMount &&
             root.scrollHeight === attempt.heightBefore &&
             Math.abs(root.scrollTop - clampScrollTop(root, attempt.requested)) < 2) {
             this.rankProbe = 'done';
@@ -958,9 +1003,11 @@ export class DomAdapter implements NavigationAdapter {
           }
           // Continue through slow mounts. The configured collection wait
           // applies after the loaded boundary remains quiet.
+          // The site's own deferred mount can take a full background timer tick.
+          const waitForSite = document.hidden && Math.abs(currentRoot.scrollTop - attempt.before) >= 1;
           const nudgeDue = collection ? !physical && !loading && currentRoot.scrollTop > 2 &&
-            elapsed - lastNudgeAt >= (!movesTowardTarget && !nudged ? 150 : 640)
-            : !nudged && elapsed >= (knownDirection && !movesTowardTarget ? 120 : 640);
+            elapsed - lastNudgeAt >= (waitForSite ? 1250 : !movesTowardTarget && !nudged ? 150 : 640)
+            : !nudged && elapsed >= (waitForSite ? 1250 : knownDirection && !movesTowardTarget ? 120 : 640);
           if (jump === null && !gap && currentSignature === beforeSignature && boundary?.node.isConnected && rect && nudgeDue) {
             nudged = true; lastNudgeAt = elapsed;
             // Once anchored, continue from the current position; never re-align the
@@ -980,18 +1027,19 @@ export class DomAdapter implements NavigationAdapter {
             finish(added > 0 || currentSignature !== beforeSignature); return;
           }
           if (elapsed >= Math.max(0, timeout - 200)) { finish(false); return; }
-          schedulePoll(physical && collection ? 240 : canRefine ? 16 : advanced ? Math.max(16, 50 - quiet) : 64);
+          schedulePoll(physical && collection ? 240 : canRefine ? 16 : advanced ? Math.max(16, 50 - quiet) :
+            document.hidden && elapsed >= 200 ? 160 : 64);
         };
         function schedulePoll(delay: number): void {
           pollDue = performance.now() + delay;
-          timer = setTimeout(poll, delay);
+          cancelPoll = scheduleNavigationCheck(poll, delay);
         }
         wakeOnMount = () => {
           if (finished || pollDue <= performance.now() + 16) return;
-          clearTimeout(timer);
+          cancelPoll?.();
           schedulePoll(16);
         };
-        signal.addEventListener('abort', aborted, { once: true }); schedulePoll(64);
+        signal.addEventListener('abort', aborted, { once: true }); schedulePoll(document.hidden ? 24 : 64);
       });
     } finally {
       renderObserver?.disconnect();
