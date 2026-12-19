@@ -17,17 +17,20 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
       const mode = ${JSON.stringify(mode)};
       const initial = ids.length - 1;
       const nodes = new Map();
-      const y = i => mode === 'resize' && i < 70 ? i * 800 : i * 1000;
+      window.landings = [];
+      if (mode === 'near') root.style.height = '1051px';
+      const y = i => mode === 'multi' && i < 80 ? Math.round(12.5 * i * i) :
+        mode === 'near' && i < 70 ? i * 960 : mode === 'resize' && i < 70 ? i * 800 : i * 1000;
       function mount(rank) {
         if (mode === 'resize' && rank < 80) turns.style.height = '97000px';
         const wanted = new Set([ids.length - 1]);
-        for (let i = Math.max(0, rank - 1); i <= Math.min(ids.length - 1, rank + 1); i++) wanted.add(i);
+        for (let i = Math.max(0, rank - (mode === 'near' ? 0 : 1)); i <= Math.min(ids.length - 1, rank + 1); i++) wanted.add(i);
         for (const [i, node] of nodes) if (!wanted.has(i)) { node.remove(); nodes.delete(i); }
         for (const i of [...wanted].sort((a,b) => a-b)) {
           if (nodes.has(i)) continue;
           const section = document.createElement('section');
           section.dataset.turnKey = ids[i];
-          section.style.cssText = 'position:absolute;inset-inline:16px;top:' + y(i) + 'px;height:1000px';
+          section.style.cssText = 'position:absolute;inset-inline:16px;top:' + y(i) + 'px;height:' + (y(i + 1) - y(i)) + 'px';
           const bubble = document.createElement('div');
           bubble.dataset.userMessageBubble = '';
           bubble.style.height = '60px';
@@ -40,7 +43,15 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
       }
       mount(initial);
       root.scrollTop = initial * 1000;
-      root.addEventListener('scroll', () => mount(ids.findLastIndex((_, i) => y(i) <= root.scrollTop + 2)));
+      root.addEventListener('scroll', () => {
+        const rank = ids.findLastIndex((_, i) => y(i) <= root.scrollTop + 2);
+        mount(rank);
+        if (rank !== initial) window.landings.push([rank, Math.round(performance.now())]);
+        if (mode === 'evict' && rank === 3 && !window.evicted) {
+          window.evicted = true;
+          setTimeout(() => { root.scrollTop = y(68); }, 180);
+        }
+      });
 
       </script>`);
     return true;
@@ -85,7 +96,7 @@ try {
   await driver.get(optionsUrl);
   await wait(() => js("return browser.scripting.getRegisteredContentScripts({ids:['chatgpt-toc']}).then(rows => rows.length === 1);"), 'fixture registration');
   const entries = messageIds.map((_, i) => ({ id: rowId(i), text: 'Local prompt ' + i, stable: true }));
-  const records = ['native', 'draft', 'resize', 'changed'].map(mode => ({
+  const records = ['native', 'draft', 'resize', 'changed', 'near', 'evict', 'multi'].map(mode => ({
     touched: 1, state: {
       version: 1, context: page(mode), branch: null, entries,
       segments: [{ ids: entries.map(entry => entry.id), ordered: true }], quarantine: [], limitReason: null,
@@ -93,6 +104,24 @@ try {
   }));
   await js("return browser.storage.local.set({'toc-index-v1': {version: 1, records: arguments[0]}});", records);
 
+  for (const [mode, target] of [['near', 24], ['evict', 3], ['multi', 32]]) {
+    await open(mode);
+    await js('window.landings = []');
+    await navigate(target);
+    await wait(async () => (await state())?.highlight === rowId(target), mode + ' exact landing');
+    const landings = await js('return window.landings');
+    const pauses = landings.slice(1).map(([,time], i) => time - landings[i][1]);
+    const { timings } = await diagnostic();
+    console.log(mode, landings, pauses, timings);
+    assert.ok(pauses.length && Math.max(...pauses) < 700);
+    assert.equal(timings.at(-1).outcome, 'stable');
+    if (mode === 'multi') {
+      assert.equal(timings.filter(t => t.method === 'rank-jump').length, 4);
+      assert.ok(landings.every(([rank], i) => !i || rank <= landings[i-1][0]));
+    }
+    if (mode === 'evict') assert.equal(timings.filter(t => t.outcome === 'evicted').length, 1);
+    assert.equal(landings.at(-1)[0], target);
+  }
   await open('native');
   const panel = () => js("return document.getElementById('chatgpt-toc-root').shadowRoot.querySelector('#toc-list').scrollTop");
   await js("document.getElementById('chatgpt-toc-root').shadowRoot.querySelector('#toc-list').scrollTop = 2600; window.sameDocument = true;");

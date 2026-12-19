@@ -98,8 +98,8 @@ test('COLLECTION-10: batched locatable IDs match exact per-ID checks using one t
     const adapter = new DomAdapter(store, () => {});
     globalThis.__collectionReadCount = 0;
     globalThis.__collectionTurns = cases.filter(id => id !== 'missing').map(id => {
-      const node = { isConnected: id !== 'disconnected' };
-      adapter.nodes.set(id, id === 'wrong-node' ? { isConnected: true } : node);
+      const node = { isConnected: id !== 'disconnected', getBoundingClientRect: () => ({ width: 120, height: 40 }), closest: () => null };
+      adapter.nodes.set(id, id === 'wrong-node' ? { ...node } : node);
       return { stableId: id, node, role: id === 'assistant' ? 'assistant' : 'user', text: id === 'wrong-text' ? 'changed' : id };
     });
     const batch = adapter.locatableIds(); assert.equal(globalThis.__collectionReadCount, 1);
