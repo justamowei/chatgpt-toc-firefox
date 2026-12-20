@@ -7,7 +7,7 @@ import { textVersion } from './native-navigation';
 export type Direction = 'older' | 'newer';
 type ReportMotion = (phase: 'jump' | 'search', direction: Direction | null) => void;
 type MountedWindow = { node: HTMLElement; ids: string[] }[];
-type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
+type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump' | 'history-head'; top: number };
 type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[]; best?: number; expansions?: number };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
 const mountSelector = turnScopeSelector + ', [data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"]';
@@ -381,6 +381,7 @@ export class DomAdapter implements NavigationAdapter {
   private nativeJump = 'off';
   private nativeAttempts = 0;
   private nativeExtent = 0;
+  private headExtent = 0;
   private async tryTurn(target: string, messageId: string, signal: AbortSignal): Promise<boolean> {
     const host = document.getElementById('chatgpt-toc-root');
     if (!host) return false;
@@ -402,7 +403,7 @@ export class DomAdapter implements NavigationAdapter {
         new Promise<string>(resolve => { timer = setTimeout(() => resolve('timeout'), 700); }),
       ]);
       if (!live()) return false;
-      if (status !== 'key' && status !== 'message') {
+      if (status !== 'key' && status !== 'message' && status !== 'direct') {
         this.nativeJump = status || 'no-response';
         return false;
       }
@@ -430,7 +431,7 @@ export class DomAdapter implements NavigationAdapter {
     }
   }
   begin(waitMs?: number, trusted = false): void {
-    this.nativeAttempts = 0; this.nativeExtent = 0;
+    this.nativeAttempts = 0; this.nativeExtent = 0; this.headExtent = 0;
     this.nativeJump = trusted && this.store.hasHistoryOrder ? 'ready' : 'off';
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
     this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null;
@@ -901,6 +902,14 @@ export class DomAdapter implements NavigationAdapter {
     const anchor = this.messageAnchor(root, target, window);
     if (anchor !== null) return { method: 'message-anchor', top: anchor };
     if (hasGap) return null;
+    // The first history prompt has a known boundary even when the page
+    // only has the newest batch. Revisit zero only after the range grows.
+    if (direction === 'older' && this.store.ordered && this.store.entries[0]?.id === target &&
+        this.store.historyMessageId(target) && root.scrollTop > 2 &&
+        root.scrollHeight > this.headExtent + 2 && window.length) {
+      this.headExtent = root.scrollHeight;
+      return { method: 'history-head', top: 0 };
+    }
     const measured = this.measuredJump(root, target, direction);
     if (measured !== null) return { method: 'measured-jump', top: measured };
     const rank = this.rankJump(root, target, window, knownDirection);
@@ -1093,7 +1102,7 @@ export class DomAdapter implements NavigationAdapter {
           }
           // Prepending can preserve exactly the same mounted IDs and
           // shift the viewport by the inserted height. Replan from there.
-          if (jump?.method === 'rank-jump' && this.store.hasHistoryOrder && jump.top === 0 &&
+          if ((jump?.method === 'rank-jump' || jump?.method === 'history-head') && this.store.hasHistoryOrder && jump.top === 0 &&
               currentRoot === root && current.length && elapsed >= 100 &&
               root.scrollTop > root.clientHeight && root.scrollHeight > attempt.heightBefore + root.clientHeight &&
               Math.abs(root.scrollHeight - attempt.heightBefore - root.scrollTop) <= 3) {

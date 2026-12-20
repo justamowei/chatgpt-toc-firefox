@@ -139,7 +139,7 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
           func: jumpInPage, args: [message.context, message.messageId, message.ticket],
         });
         const value = results[0]?.result;
-        return typeof value === 'string' && ['key','message','missing','ambiguous','no-fiber','no-current-root','no-conversation','no-entries','no-controller','scan-limit','failed'].includes(value)
+        return typeof value === 'string' && ['key','message','direct','missing','ambiguous','no-fiber','no-current-root','no-conversation','no-entries','no-controller','scan-limit','failed'].includes(value)
           ? value : 'failed';
       }).catch(() => 'failed');
     }

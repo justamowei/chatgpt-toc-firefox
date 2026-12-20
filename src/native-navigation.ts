@@ -51,6 +51,7 @@ export function jumpInPage(context: string, messageId: string, ticket: string): 
     if (!roots.size) return attached ? 'no-current-root' : 'no-fiber';
     const keys = new Map<Controller, string>();
     const refs = new Set<Controller>();
+    const direct = new Set<Controller>();
     const seen = new Set<Fiber>();
     const pending = [...roots];
     let stage = 0, inspectedEntries = 0;
@@ -68,9 +69,12 @@ export function jumpInPage(context: string, messageId: string, ticket: string): 
       if (!Array.isArray(p.entries)) continue;
       stage = Math.max(stage, 2);
       const api = p.turnListApi;
-      const handles = [f.ref?.current, p.ref?.current].filter((v): v is Controller =>
+      const handles = [f.ref?.current, p.ref?.current, api].filter((v): v is Controller =>
         typeof v?.scrollToMessage === 'function');
       if (typeof api?.scrollToKey !== 'function' && !handles.length) continue;
+      // An ID-aware handle can resolve a turn outside the loaded page.
+      // Keep this fallback separate from confirmed list matches.
+      for (const handle of handles) direct.add(handle);
       stage = 3;
       inspectedEntries += p.entries.length;
       if (inspectedEntries > 100000) return 'scan-limit';
@@ -86,7 +90,9 @@ export function jumpInPage(context: string, messageId: string, ticket: string): 
     }
     if (!current()) return 'failed';
     if (keys.size > 1 || (!keys.size && refs.size > 1)) return 'ambiguous';
-    if (!keys.size && !refs.size) return ['no-conversation', 'no-entries', 'no-controller', 'missing'][stage];
+    const byId = !keys.size && !refs.size && direct.size > 0;
+    if (byId && direct.size !== 1) return 'ambiguous';
+    if (!byId && !keys.size && !refs.size) return ['no-conversation', 'no-entries', 'no-controller', 'missing'][stage];
     const controller = new AbortController();
     const stop = () => controller.abort();
     document.addEventListener('toc-stop-' + ticket, stop, { once: true, signal: controller.signal });
@@ -99,7 +105,8 @@ export function jumpInPage(context: string, messageId: string, ticket: string): 
       Promise.resolve(result).catch(stop);
       return 'key';
     }
-    Promise.resolve([...refs][0].scrollToMessage!(messageId)).catch(stop);
-    return 'message';
+    const handle = [...(byId ? direct : refs)][0];
+    Promise.resolve(handle.scrollToMessage!(messageId)).catch(stop);
+    return byId ? 'direct' : 'message';
   } catch { return 'failed'; }
 }

@@ -97,6 +97,8 @@ try {
         inner.append(row);
       }
     }
+    document.addEventListener('fixture-first',()=>{first=0;draw();root.scrollTop=0;draw()});
+    document.addEventListener('fixture-last',()=>{first=113;draw();root.scrollTop=15000;draw()});
     root.style.overflowAnchor='none';
     draw();root.scrollTop=15000;draw();
     root.addEventListener('scroll',()=>{
@@ -110,7 +112,40 @@ try {
     });
   `);
   await driver.sleep(350);
-  // Cold jump before any scroll measurements. The controller lives on a
+  // Cold target is absent from entries. Only the ID handle can load it.
+  const initialStamp=await js('return performance.timeOrigin');
+  await js(`
+    const script=document.createElement('script');
+    script.textContent=arguments[0];
+    document.body.append(script);
+  `.replace('arguments[0]', JSON.stringify(`
+    (() => {
+      const root=document.querySelector('main');
+      const props={conversationId:'${id}',entries:[{turnKey:'last',turn:{messageIds:['u128']}}],
+        turnListApi:{scrollToKey(){document.body.dataset.wrongKey='yes'}}};
+      const fiber={memoizedProps:props,ref:{current:{scrollToMessage(id){
+        if(id==='u0')document.dispatchEvent(new Event('fixture-first'));
+      }}}};
+      root.__reactFiber$partial=fiber;
+      document.addEventListener('fixture-key-only',()=>delete fiber.ref);
+      document.addEventListener('fixture-remove',()=>delete root.__reactFiber$partial);
+    })();
+  `)));
+  for(const kind of ['direct-mounted','missing']){
+    await click('[data-entry-id="turn-key:user:u0"].entry');
+    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt 0'"),15000);
+    const nav=(await info()).navigation;
+    console.log('last to first',nav.nativeJump,nav.load.steps,nav.lastAttempt?.method);
+    assert.equal(nav.nativeJump,kind);
+    if(kind==='direct-mounted') assert.equal(nav.load.steps,0);
+    else {assert.equal(nav.lastAttempt.method,'history-head');assert.ok(nav.load.steps<=9);}
+    assert.equal(await js('return performance.timeOrigin'),initialStamp);
+    assert.equal(await js('return document.body.dataset.wrongKey'),null);
+    await js("document.dispatchEvent(new Event('fixture-key-only'));document.dispatchEvent(new Event('fixture-last'))");
+    await driver.sleep(350);
+  }
+  await js("document.dispatchEvent(new Event('fixture-remove'))");
+  // The controller lives on a
   // sibling of the visible rows, reachable only from the committed root.
   const coldStamp=await js("return performance.timeOrigin");
   await js(`
@@ -175,7 +210,7 @@ try {
       };
       const fiber={memoizedProps:props};
       const mode=document.body.dataset.mode;
-      if(mode==='message') fiber.ref={current:{scrollToMessage:id=>go(+id.slice(1))}};
+      if(mode==='message' || mode==='direct-noop') fiber.ref={current:{scrollToMessage:id=>go(+id.slice(1))}};
       else props.turnListApi={scrollToKey:(key,pick,opts)=>{
         if(mode==='delay'){
           document.body.dataset.pending='yes';
@@ -184,6 +219,7 @@ try {
         }
         if(opts.align==='top' && mode!=='noop') go(+key.slice(3));
       }};
+      if(mode==='direct-noop'){props.entries=[];fiber.ref.current.scrollToMessage=()=>{};}
       if(mode==='missing') props.entries=[];
       if(mode==='wrong') props.conversationId='other';
       if(mode==='ambiguous') props.entries.push(props.entries[65]);
@@ -192,7 +228,7 @@ try {
     document.addEventListener('fixture-attach', attach);
   `)));
   for(const [mode,target,expected] of [['key',85,'key-mounted'],['message',12,'message-mounted'],
-    ['missing',96,'missing'],['wrong',44,'no-conversation'],['ambiguous',65,'ambiguous'],['noop',21,'key-no-mount']]){
+    ['direct-noop',78,'direct-no-mount'],['missing',96,'missing'],['wrong',44,'no-conversation'],['ambiguous',65,'ambiguous'],['noop',21,'key-no-mount']]){
     await js("document.body.dataset.mode='"+mode+"';delete document.body.dataset.nativeTarget; document.dispatchEvent(new Event('fixture-attach'))");
     await click('[data-entry-id="turn-key:user:u'+target+'"].entry');
     await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt "+target+"'"),8000);
