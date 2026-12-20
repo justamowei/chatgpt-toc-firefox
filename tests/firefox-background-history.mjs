@@ -78,5 +78,50 @@ try {
   await click('#toc-complete');
   await driver.wait(async()=> (await info()).history.state==='access-denied',3000);
   assert.equal((await rows()).length,129);
+  // Only the latest 16 prompts occupy scroll space. Each visit to the
+  // upper edge adds 16 more, keeping the current prompt in view.
+  await js(`
+    const root=document.querySelector('main'), inner=document.createElement('div');
+    root.replaceChildren(inner);
+    let first=113;
+    function draw(){
+      inner.style.height=(129-first)*1000+'px';
+      const start=Math.min(127,first+Math.floor(root.scrollTop/1000));
+      inner.replaceChildren();
+      inner.style.position='relative';
+      for(let n=start;n<=start+1;n++){
+        const row=document.createElement('section');
+        row.dataset.turnKey='u'+n;
+        row.style.cssText='position:absolute;height:40px;top:'+(n-first)*1000+'px';
+        row.innerHTML='<div data-user-message-bubble>Prompt '+n+'</div>';
+        inner.append(row);
+      }
+    }
+    root.style.overflowAnchor='none';
+    draw();root.scrollTop=15000;draw();
+    root.addEventListener('scroll',()=>{
+      if(first && root.scrollTop<2){
+        const delta=Math.min(16,first);
+        first-=delta;
+        inner.style.height=(129-first)*1000+'px';
+        root.scrollTop=delta*1000;
+      }
+      draw();
+    });
+  `);
+  await driver.sleep(350);
+  for (const target of [4,121,35]) {
+    if (target===35) {
+      await js("const root=document.querySelector('main'); root.scrollTop+=250; root.querySelectorAll('section').forEach(s=>s.style.height='40px')");
+      await driver.sleep(250);
+    }
+    await ui("s.querySelectorAll('#toc-list [data-entry-id]')["+target+"].click()");
+    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation!=='loading'"),15000).catch(async e=>{console.log((await info()).navigation);throw e;});
+    const nav=(await info()).navigation;
+    console.log(target,nav.stopReason,nav.load,nav.lastAttempt?.method);
+    assert.equal(nav.stopReason,'located');
+    assert.ok(nav.load.steps<=(target===4?10:3));
+    assert.equal(await js("return document.querySelector('[data-chatgpt-toc-highlight]')?.textContent"),'Prompt '+target);
+  }
   console.log('PASS hidden paging, order, mounted count, scroll, explicit click, cancel and denial');
 } finally {await close();}

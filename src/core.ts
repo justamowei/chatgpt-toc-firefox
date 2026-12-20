@@ -171,6 +171,8 @@ export class IndexStore {
   // Restored IDs require a live body witness independently of saved ordering.
   // Neither identity recovery nor ordering supplies a completeness proof.
   readonly recoveredIds = new Set<string>();
+  private historyEpoch = -1;
+  get hasHistoryOrder(): boolean { return this.historyEpoch === this.epoch; }
   private seekableIds = new Set<string>();
   private retiredIds = new Set<string>();
   private graph: OrderGraph = new Map();
@@ -339,6 +341,7 @@ export class IndexStore {
     const stable = draft.entries.filter(e => e.stable);
     if (stable.length !== entries.length || stable.some((e, i) => e.id !== entries[i].id)) return 'conflict';
     Object.assign(this, draft);
+    this.historyEpoch = this.epoch;
     return 'ok';
   }
   private applyEdit(edit: Snapshot['submittedEdit'], items: Map<string, Entry>): boolean {
