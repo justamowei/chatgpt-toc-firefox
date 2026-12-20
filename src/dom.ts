@@ -75,6 +75,7 @@ export class DomAdapter implements NavigationAdapter {
   private triedMessageAnchor = false;
   private historyScale?: { epoch: number; ids: string[]; offsets: number[] };
   private edgeBatches = 0;
+  private edgeReentries = 0;
   private weightedJumps = 0;
   setHistoryWeights(weights: number[]): void {
     const ids = this.store.entries.filter(e => e.stable).map(e => e.id);
@@ -389,7 +390,7 @@ export class DomAdapter implements NavigationAdapter {
   }
   begin(waitMs?: number): void {
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
-    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null; this.edgeBatches = 0; this.weightedJumps = 0;
+    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null; this.edgeBatches = 0; this.edgeReentries = 0; this.weightedJumps = 0;
     this.retriedEviction = false; this.timings = [];
     this.lastAttempt = null; this.lastLoadReport = { phase: waitMs !== undefined ? 'head' : 'scan', added: 0, steps: 0 };
     this.collection = waitMs !== undefined ? { waitMs, boundary: new CollectionBoundaryWitness(), lastRenderActivity: -Infinity } : null;
@@ -408,7 +409,7 @@ export class DomAdapter implements NavigationAdapter {
     const root = this.scroller(this.nodes.values().next().value);
     return { scroll: { tag: root.tagName, marked: root.hasAttribute('data-scroll-root'), overflow: getComputedStyle(root).overflowY,
       client: root.clientHeight, width: root.clientWidth, height: root.scrollHeight, top: root.scrollTop, connected: root.isConnected },
-      historyOrder: this.store.hasHistoryOrder, edgeBatches: this.edgeBatches, weightedJumps: this.weightedJumps, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
+      historyOrder: this.store.hasHistoryOrder, edgeBatches: this.edgeBatches, edgeReentries: this.edgeReentries, weightedJumps: this.weightedJumps, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
       collection: this.collection ? 'head' : null, load: this.lastLoadReport, lastAttempt: this.lastAttempt, timings: this.timings };
   }
   private top(node: HTMLElement): number {
@@ -865,7 +866,7 @@ export class DomAdapter implements NavigationAdapter {
   private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction,
     hasGap: boolean, knownDirection: Direction | null): Jump | null {
     if (target === null || !this.store.canSeek(target) || this.returnWitness?.id === target) return null;
-    if (this.store.hasHistoryOrder && this.store.ordered && !hasGap && root.scrollTop > 2 &&
+    if (this.store.hasHistoryOrder && this.store.ordered && !hasGap && root.scrollHeight > root.clientHeight + 2 &&
         direction === 'older' && this.store.entries[0]?.id === target && this.edgeBatches < 100) {
       return { method: 'history-edge', top: 0 };
     }
@@ -979,7 +980,8 @@ export class DomAdapter implements NavigationAdapter {
       }
       return await new Promise<boolean>(resolve => {
         const started = performance.now();
-        let edgeHeight = attempt.heightBefore;
+        let edgeHeight = attempt.heightBefore, lastEdge = started, departures = 0;
+        let returning = false, edgeProgress = false;
         let cancelPoll: (() => void) | undefined, pollDue = 0, nudged = false, finished = false, lastNudgeAt = 0;
         let changedSince = started, last = beforeSignature;
         const finish = (progress: boolean, outcome = progress ? 'advanced' : 'stalled') => {
@@ -995,18 +997,42 @@ export class DomAdapter implements NavigationAdapter {
           const currentRoot = this.scroller(this.nodes.values().next().value), current = this.frontier(currentRoot), currentSignature = signature(current);
           attempt.after = currentRoot.scrollTop; attempt.heightAfter = currentRoot.scrollHeight;
           attempt.replaced ||= currentRoot !== root || !root.isConnected;
-          // A prepend moves both scrollTop and height by the inserted block.
-          // Stay in this batch, without waiting for intermediate rows to settle.
-          if (jump?.method === 'history-edge' && currentRoot === root && root.isConnected &&
-              targetId && !this.mounted(targetId) && this.store.hasHistoryOrder && this.store.ordered &&
-              this.store.entries[0]?.id === targetId && this.edgeBatches < 100 &&
-              root.scrollTop > 2 && root.scrollHeight > edgeHeight + 2 &&
-              Math.abs(root.scrollHeight - edgeHeight - root.scrollTop) <= 4) {
-            this.edgeBatches++;
-            edgeHeight = root.scrollHeight;
-            this.scrollConversation(root, 0, true);
-            if (performance.now() - started > Math.min(1200, timeout - 300)) { finish(true, 'prepended'); return; }
-            schedulePoll(16); return;
+          // A page may grow while pinned at zero, or compensate later by
+          // only part of the inserted height. Neither implies a failed jump.
+          if (jump?.method === 'history-edge' && targetId) {
+            if (this.mounted(targetId)) { finish(true, 'mounted'); return; }
+            if (currentRoot !== root || !root.isConnected || !this.store.hasHistoryOrder ||
+                !this.store.ordered || this.store.entries[0]?.id !== targetId) {
+              finish(false, 'replan'); return;
+            }
+            const tick = performance.now();
+            if (tick - started >= Math.min(4000, timeout - 300)) {
+              finish(edgeProgress, edgeProgress ? 'prepended' : 'stalled'); return;
+            }
+            if (root.scrollHeight > edgeHeight + 4) {
+              edgeHeight = root.scrollHeight;
+              lastEdge = tick;
+              departures = 0;
+              edgeProgress = true;
+            }
+            if (returning || root.scrollTop > 2) {
+              if (!returning) this.edgeBatches++;
+              returning = false;
+              lastEdge = tick;
+              this.scrollConversation(root, 0, true);
+              schedulePoll(32); return;
+            }
+            // Some loaders only observe a new top crossing. Re-arm after
+            // a quiet interval, without walking through individual prompts.
+            if (tick - lastEdge >= (departures ? 650 : 180) && departures < 3 &&
+                !this.boundaryLoading(root, this.viewport(root)) && root.scrollHeight > root.clientHeight + 2) {
+              departures++;
+              this.edgeReentries++;
+              returning = true;
+              this.scrollConversation(root, Math.min(64, root.clientHeight / 5));
+              schedulePoll(40); return;
+            }
+            schedulePoll(tick - lastEdge < 250 ? 48 : 120); return;
           }
           const added = this.store.entries.filter(e => e.stable && !before.has(e.id)).length;
           const now = performance.now(), elapsed = now - started;

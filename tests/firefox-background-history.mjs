@@ -100,7 +100,20 @@ try {
     document.addEventListener('reset-tail',()=>{first=113;draw();root.scrollTop=15000;draw()});
     root.style.overflowAnchor='none';
     draw();root.scrollTop=15000;draw();
+    let busy=false;
     root.addEventListener('scroll',()=>{
+      if(document.body.dataset.paging && first && root.scrollTop<2){
+        if(busy)return;
+        busy=true;
+        setTimeout(()=>{
+          first=Math.max(0,first-16);
+          draw();
+          if(document.body.dataset.paging==='late' && first){
+            setTimeout(()=>{root.scrollTop=1245;busy=false},110);
+          }else busy=false;
+        },80);
+        return;
+      }
       if(first && root.scrollTop<2){
         const delta=Math.min(16,first);
         first-=delta;
@@ -122,6 +135,21 @@ try {
   assert.equal(await js('return performance.timeOrigin'),stamp);
   await js("document.dispatchEvent(new Event('reset-tail'))");
   await driver.sleep(350);
+  for(const mode of ['fixed','late']){
+    await js("document.body.dataset.paging='"+mode+"'");
+    const started=Date.now();
+    await click('[data-entry-id="turn-key:user:u0"].entry');
+    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt 0'"),15000);
+    const nav=(await info()).navigation;
+    console.log(mode,nav.load,nav.edgeBatches,nav.edgeReentries,Date.now()-started);
+    assert.ok(nav.timings.some(t=>t.method==='history-edge'));
+    assert.ok(nav.timings.every(t=>t.method==='history-edge'||t.method==='align'));
+    if(mode==='fixed')assert.ok(nav.edgeReentries>=7);
+    assert.ok(nav.load.steps<=3);
+    assert.equal(await js('return performance.timeOrigin'),stamp);
+    await js("delete document.body.dataset.paging;document.dispatchEvent(new Event('reset-tail'))");
+    await driver.sleep(350);
+  }
   for (const target of [4,121,35]) {
     if (target===35) {
       await js("const root=document.querySelector('main'); root.scrollTop+=250; root.querySelectorAll('section').forEach(s=>s.style.height='40px')");
