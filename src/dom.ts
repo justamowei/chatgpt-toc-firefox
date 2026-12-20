@@ -7,8 +7,8 @@ import { textVersion } from './native-navigation';
 export type Direction = 'older' | 'newer';
 type ReportMotion = (phase: 'jump' | 'search', direction: Direction | null) => void;
 type MountedWindow = { node: HTMLElement; ids: string[] }[];
-type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump' | 'history-edge'; top: number };
-type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[]; best?: number; expansions?: number };
+type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump'; top: number };
+type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[] };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
 const mountSelector = turnScopeSelector + ', [data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"]';
 const clampScrollTop = (root: HTMLElement, top: number): number => Math.max(0, Math.min(top, root.scrollHeight - root.clientHeight));
@@ -73,16 +73,6 @@ export class DomAdapter implements NavigationAdapter {
   private geometryRoot: HTMLElement | null = null;
   private triedMeasuredJump = false;
   private triedMessageAnchor = false;
-  private historyScale?: { epoch: number; ids: string[]; offsets: number[] };
-  private edgeBatches = 0;
-  private edgeReentries = 0;
-  private weightedJumps = 0;
-  setHistoryWeights(weights: number[]): void {
-    const ids = this.store.entries.filter(e => e.stable).map(e => e.id);
-    const offsets = [0];
-    for (const weight of weights) offsets.push(offsets[offsets.length - 1] + weight);
-    this.historyScale = ids.length === weights.length ? { epoch: this.store.epoch, ids, offsets } : undefined;
-  }
   private rankProbe: RankProbe | 'done' | null = null;
   private adjacent = new Map<string, string>();
   private answerPrompts = new Map<string, string>();
@@ -390,7 +380,7 @@ export class DomAdapter implements NavigationAdapter {
   }
   begin(waitMs?: number): void {
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
-    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null; this.edgeBatches = 0; this.edgeReentries = 0; this.weightedJumps = 0;
+    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null;
     this.retriedEviction = false; this.timings = [];
     this.lastAttempt = null; this.lastLoadReport = { phase: waitMs !== undefined ? 'head' : 'scan', added: 0, steps: 0 };
     this.collection = waitMs !== undefined ? { waitMs, boundary: new CollectionBoundaryWitness(), lastRenderActivity: -Infinity } : null;
@@ -409,7 +399,7 @@ export class DomAdapter implements NavigationAdapter {
     const root = this.scroller(this.nodes.values().next().value);
     return { scroll: { tag: root.tagName, marked: root.hasAttribute('data-scroll-root'), overflow: getComputedStyle(root).overflowY,
       client: root.clientHeight, width: root.clientWidth, height: root.scrollHeight, top: root.scrollTop, connected: root.isConnected },
-      historyOrder: this.store.hasHistoryOrder, edgeBatches: this.edgeBatches, edgeReentries: this.edgeReentries, weightedJumps: this.weightedJumps, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
+      prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
       collection: this.collection ? 'head' : null, load: this.lastLoadReport, lastAttempt: this.lastAttempt, timings: this.timings };
   }
   private top(node: HTMLElement): number {
@@ -733,92 +723,42 @@ export class DomAdapter implements NavigationAdapter {
     const segment = this.store.segments.find(part => part.ordered && part.ids.includes(id));
     if (!segment || segment.ids.length < 8) return null;
     const viewport = this.viewport(root);
-    const history = this.store.hasHistoryOrder;
-    let candidates = window.flatMap(item => item.ids);
-    const visible = window.some(item => {
+    if (!window.some(item => {
       const rect = item.node.getBoundingClientRect();
       return rect.bottom > viewport.top && rect.top < viewport.bottom;
-    });
-    if (history && (!visible || !candidates.some(key => this.store.mounted.has(key)))) {
-      // Inside a long answer the prompt bubbles may both be off screen.
-      // Only use the nearest pair when the directory proves adjacency.
-      const live = segment.ids.flatMap(key => {
-        const node = this.nodes.get(key);
-        if (!node || !root.contains(node) || !this.store.mounted.has(key) || !this.mounted(key)) return [];
-        return [{ key, top: node.getBoundingClientRect().top }];
-      });
-      const above = live.filter(row => row.top <= viewport.top).at(-1);
-      const below = live.find(row => row.top >= viewport.bottom);
-      if (!above || !below || segment.ids.indexOf(below.key) !== segment.ids.indexOf(above.key) + 1) return null;
-      candidates = [above.key, below.key];
-      knownDirection = segment.ids.indexOf(id) < segment.ids.indexOf(above.key) ? 'older' : 'newer';
-    } else if (!visible) return null;
+    })) return null;
     const { scrollHeight: extent, clientHeight: height, clientWidth: width } = root;
-    const probe: RankProbe = this.rankProbe ?? { root, extent, width, height, samples: new Map<string, number>(), requests: [] };
+    const probe = this.rankProbe ?? { root, extent, width, height, samples: new Map<string, number>(), requests: [] };
     if (probe.root !== root || probe.width !== width || probe.height !== height) {
       this.rankProbe = 'done';
       return null;
     }
-    // Discard samples tied to the old scroll extent.
-    const expanded = extent > probe.extent + height / 4;
+    // Remeasure after a virtual resize without resetting the retry budget.
     if (Math.abs(probe.extent - extent) > height / 4) {
       probe.samples.clear();
       probe.extent = extent;
     }
     this.rankProbe = probe;
-
+    if (probe.requests.length >= 5) return null;
     const ranks = new Map(segment.ids.map((promptId, rank) => [promptId, rank]));
     const target = ranks.get(id)!;
     const currentRanks: number[] = [];
-    for (const promptId of candidates) {
+    for (const promptId of window.flatMap(item => item.ids)) {
       const rank = ranks.get(promptId), node = this.nodes.get(promptId);
       if (rank === undefined || !node || !this.mounted(promptId) || !root.contains(node)) continue;
       currentRanks.push(rank);
       probe.samples.set(promptId, root.scrollTop + node.getBoundingClientRect().top - viewport.top);
     }
     if (!currentRanks.length || (!probe.requests.length && currentRanks.some(rank => Math.abs(target - rank) < 5))) return null;
-    // A new page changes the meaning of every pixel (including zero).
-    // Renew the probe budget only on closer ranks or a verified prepend.
-    const distance = Math.min(...currentRanks.map(rank => Math.abs(rank - target)));
-    if (history && expanded && (distance < (probe.best ?? Infinity) ||
-        (probe.requests.at(-1) === 0 && (probe.expansions ?? 0) < 12))) {
-      probe.requests = [];
-      probe.expansions = (probe.expansions ?? 0) + 1;
-    }
-    probe.best = Math.min(distance, probe.best ?? Infinity);
-    if (probe.requests.length >= 5) return null;
     const samples = [...probe.samples].flatMap(([promptId, top]) => {
       const rank = ranks.get(promptId);
       return rank === undefined ? [] : [{ rank, top }];
     });
-    const scale = this.historyScale;
-    const weights = history && scale?.epoch === this.store.epoch && scale.ids.length === segment.ids.length &&
-      segment.ids.every((key, i) => key === scale.ids[i]) ? scale.offsets : null;
-    const estimated = weights
-      ? estimateRankTop(weights[target], weights[segment.ids.length], extent,
-          samples.map(s => ({ rank: weights[s.rank], top: s.top })))
-      : estimateRankTop(target, segment.ids.length, extent, samples);
+    const estimated = estimateRankTop(target, segment.ids.length, extent, samples);
     if (estimated === null) return null;
     // A global average can sail over several short replies near the target.
     // Limit the final approach to the spacing of live consecutive prompts.
     let approach = estimated;
-    if (history && target < Math.min(...currentRanks) && distance >= 5) {
-      // The server directory can include many pages above scrollTop=0.
-      // Estimate their reach from the live tail, never from a pinned gap.
-      const edge = Math.min(...currentRanks);
-      const y = probe.samples.get(segment.ids[edge])!;
-      const tailPitch = (extent - y) / (segment.ids.length - edge);
-      if (weights && segment.ids.length - edge >= 6 && !samples.some(s => s.rank <= target)) {
-        const unit = (extent - y) / (weights[segment.ids.length] - weights[edge]);
-        if (unit > 0 && y < weights[edge] * unit * .8) approach = y - unit * (weights[edge] - weights[target]);
-      }
-      const adjacentTop = probe.samples.get(segment.ids[edge + 1]);
-      const pitch = adjacentTop !== undefined && currentRanks.includes(edge + 1)
-        ? Math.min(tailPitch, adjacentTop - y) : tailPitch;
-      if ((!weights || segment.ids.length - edge < 6) && pitch > 0 && y < edge * pitch * .8 && !samples.some(s => s.rank <= target)) {
-        approach = Math.min(approach, y - distance * pitch);
-      }
-    }
     if (knownDirection && probe.requests.length) {
       const sign = knownDirection === 'older' ? -1 : 1;
       const edgeRank = sign < 0 ? Math.min(...currentRanks) : Math.max(...currentRanks);
@@ -842,7 +782,6 @@ export class DomAdapter implements NavigationAdapter {
     const minMove = knownDirection && probe.requests.length ? height / 4 : height;
     if (Math.abs(delta) < minMove || (knownDirection && (delta < 0 ? 'older' : 'newer') !== knownDirection) ||
       probe.requests.some(previous => Math.abs(previous - top) < Math.min(minMove, height / 2))) return null;
-    if (weights) this.weightedJumps++;
     probe.requests.push(top);
     return top;
   }
@@ -866,10 +805,6 @@ export class DomAdapter implements NavigationAdapter {
   private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction,
     hasGap: boolean, knownDirection: Direction | null): Jump | null {
     if (target === null || !this.store.canSeek(target) || this.returnWitness?.id === target) return null;
-    if (this.store.hasHistoryOrder && this.store.ordered && !hasGap && root.scrollHeight > root.clientHeight + 2 &&
-        direction === 'older' && this.store.entries[0]?.id === target && this.edgeBatches < 100) {
-      return { method: 'history-edge', top: 0 };
-    }
     const anchor = this.messageAnchor(root, target, window);
     if (anchor !== null) return { method: 'message-anchor', top: anchor };
     if (hasGap) return null;
@@ -980,8 +915,6 @@ export class DomAdapter implements NavigationAdapter {
       }
       return await new Promise<boolean>(resolve => {
         const started = performance.now();
-        let edgeHeight = attempt.heightBefore, lastEdge = started, departures = 0;
-        let returning = false, edgeProgress = false;
         let cancelPoll: (() => void) | undefined, pollDue = 0, nudged = false, finished = false, lastNudgeAt = 0;
         let changedSince = started, last = beforeSignature;
         const finish = (progress: boolean, outcome = progress ? 'advanced' : 'stalled') => {
@@ -997,43 +930,6 @@ export class DomAdapter implements NavigationAdapter {
           const currentRoot = this.scroller(this.nodes.values().next().value), current = this.frontier(currentRoot), currentSignature = signature(current);
           attempt.after = currentRoot.scrollTop; attempt.heightAfter = currentRoot.scrollHeight;
           attempt.replaced ||= currentRoot !== root || !root.isConnected;
-          // A page may grow while pinned at zero, or compensate later by
-          // only part of the inserted height. Neither implies a failed jump.
-          if (jump?.method === 'history-edge' && targetId) {
-            if (this.mounted(targetId)) { finish(true, 'mounted'); return; }
-            if (currentRoot !== root || !root.isConnected || !this.store.hasHistoryOrder ||
-                !this.store.ordered || this.store.entries[0]?.id !== targetId) {
-              finish(false, 'replan'); return;
-            }
-            const tick = performance.now();
-            if (tick - started >= Math.min(4000, timeout - 300)) {
-              finish(edgeProgress, edgeProgress ? 'prepended' : 'stalled'); return;
-            }
-            if (root.scrollHeight > edgeHeight + 4) {
-              edgeHeight = root.scrollHeight;
-              lastEdge = tick;
-              departures = 0;
-              edgeProgress = true;
-            }
-            if (returning || root.scrollTop > 2) {
-              if (!returning) this.edgeBatches++;
-              returning = false;
-              lastEdge = tick;
-              this.scrollConversation(root, 0, true);
-              schedulePoll(32); return;
-            }
-            // Some loaders only observe a new top crossing. Re-arm after
-            // a quiet interval, without walking through individual prompts.
-            if (tick - lastEdge >= (departures ? 650 : 180) && departures < 3 &&
-                !this.boundaryLoading(root, this.viewport(root)) && root.scrollHeight > root.clientHeight + 2) {
-              departures++;
-              this.edgeReentries++;
-              returning = true;
-              this.scrollConversation(root, Math.min(64, root.clientHeight / 5));
-              schedulePoll(40); return;
-            }
-            schedulePoll(tick - lastEdge < 250 ? 48 : 120); return;
-          }
           const added = this.store.entries.filter(e => e.stable && !before.has(e.id)).length;
           const now = performance.now(), elapsed = now - started;
           if (currentSignature !== last) { last = currentSignature; changedSince = performance.now(); }
@@ -1091,14 +987,6 @@ export class DomAdapter implements NavigationAdapter {
             current[0].ids.some(id => !beforeMounted.has(id) && this.store.mounted.has(id) && this.store.canSeek(id))) {
             this.lastLoadReport.added += added;
             finish(true, 'overlap'); return;
-          }
-          // Prepending can preserve exactly the same mounted IDs and
-          // shift the viewport by the inserted height. Replan from there.
-          if (jump?.method === 'rank-jump' && this.store.hasHistoryOrder && jump.top === 0 &&
-              currentRoot === root && current.length && elapsed >= 100 &&
-              root.scrollTop > root.clientHeight && root.scrollHeight > attempt.heightBefore + root.clientHeight &&
-              Math.abs(root.scrollHeight - attempt.heightBefore - root.scrollTop) <= 3) {
-            finish(true, 'prepended'); return;
           }
           const quiet = now - changedSince;
           // The nearest window can switch to already-mounted pinned turns.

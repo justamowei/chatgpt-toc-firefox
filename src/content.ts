@@ -66,18 +66,11 @@ function start(): Instance {
   const earlier = button('收集整段對話', () => { void navigate(null); }); earlier.id = 'toc-earlier';
   let historyTask: AbortController | null = null;
   let historyReport = { state: 'idle', pages: 0, count: 0 };
-  const complete = make('button', '', '背景讀取（實驗）');
+  const complete = make('button', '', '背景讀取');
   complete.type = 'button'; complete.id = 'toc-complete';
   complete.title = '使用目前登入狀態唯讀取得這段對話，提問會依目錄設定保存在本機。無須捲動。';
   complete.addEventListener('click', event => {
     if (event.isTrusted) void readHistory();
-  }, { signal: events.signal });
-  let separateBusy = false;
-  const separate = make('button', '', '分窗收集（暫調視窗）');
-  separate.type = 'button'; separate.id = 'toc-separate';
-  separate.title = '移出本分頁，空間不足時暫時縮小原視窗。請保持收集視窗部分可見，停止後嘗試還原。';
-  separate.addEventListener('click', event => {
-    if (event.isTrusted) void collectInWindow();
   }, { signal: events.signal });
   const back = button('回到剛才位置', () => { void restore(); }); back.id = 'toc-back';
   const stop = button('停止', () => {
@@ -115,7 +108,7 @@ function start(): Instance {
       limitReason: store.limitReason, quarantineReasons: [...new Set(store.quarantine.map(group => group.reason))],
       navigation: { ...adapter.diagnostic(), stopReason: navigator.lastStopReason, mode: 'in-page' }, observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
   }); diagnose.id = 'toc-diagnose';
-  footer.append(complete, earlier, separate, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
+  footer.append(complete, earlier, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
   const hint = make('div', 'hint', 'Shift＋O 開啟 · Esc 收合');
   panel.append(header, searchWrap, scope, list, status, footer, diagnosis, copyDiagnosis, hint); shell.append(panel, rail); shadow.append(shell); document.documentElement.append(host);
   const adapter = new DomAdapter(store, refresh, (kind, id) => observation.note(kind, id), showMotion);
@@ -129,7 +122,7 @@ function start(): Instance {
     markers.removeAttribute('data-waiting');
     if (state === 'loading' && collecting) markers.dataset.direction = 'older';
     else delete markers.dataset.direction;
-    stop.hidden = state !== 'loading'; complete.disabled = earlier.disabled = separate.disabled = separateBusy || state === 'loading';
+    stop.hidden = state !== 'loading'; complete.disabled = earlier.disabled = state === 'loading';
     stop.textContent = '停止';
   }
   const directionLabel = { older: { arrow: '↑', word: '往上' }, newer: { arrow: '↓', word: '往下' } };
@@ -352,7 +345,7 @@ function start(): Instance {
       if (waiting) {
         showProgress(`已收錄 ${store.entries.length} 則 · 等待較早提問（${Math.floor(adapter.headQuietMs / 1000)}／${collectionSettings.collectionWaitMinutes * 60} 秒）。`, '等待補載');
       } else {
-        showProgress(`↑ ${separateBusy ? '獨立收集中，請保持視窗可見' : '正在往上收集'} · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`, '↑ 收集');
+        showProgress(`↑ 正在往上收集 · 本次新增 ${Math.max(0, store.entries.length - collectionStart)} 則 · 最多 ${collectionSettings.collectionMinutes} 分鐘，可按停止。`, '↑ 收集');
       }
     }
   }
@@ -369,10 +362,10 @@ function start(): Instance {
     if (refreshTimer === undefined) refreshTimer = setTimeout(() => { refreshTimer = undefined; collect(); render(); }, 120);
   }
   async function readHistory(): Promise<void> {
-    if (!alive || clearing || separateBusy || navigationPending || historyTask || navigator.state === 'loading') return;
+    if (!alive || clearing || navigationPending || historyTask || navigator.state === 'loading') return;
     const context = location.origin + location.pathname;
     if (pendingRestore) await pendingRestore;
-    if (!alive || clearing || separateBusy || navigationPending || historyTask || context !== store.context ||
+    if (!alive || clearing || navigationPending || historyTask || context !== store.context ||
         context !== location.origin + location.pathname) return;
     const task = historyTask = new AbortController(), epoch = store.epoch;
     const current = () => alive && historyTask === task && epoch === store.epoch &&
@@ -392,7 +385,6 @@ function start(): Instance {
       if (!current()) return;
       const outcome = store.importHistory(result.entries);
       if (outcome !== 'ok') throw new HistoryError(outcome === 'capacity' ? 'limit' : 'changed');
-      adapter.setHistoryWeights(result.turnWeights);
       historyReport = { state: 'loaded', pages: result.pages, count: result.entries.length };
       persistence.schedule();
       showNavigation('idle', '已讀取伺服器分支 ' + result.entries.length + ' 則提問，共 ' + result.pages + ' 頁。');
@@ -413,35 +405,6 @@ function start(): Instance {
         if (historyReport.state === 'loading') { historyReport.state = 'cancelled'; showNavigation('cancelled'); }
         render();
       }
-    }
-  }
-  async function collectInWindow(): Promise<void> {
-    if (!alive || clearing || separateBusy || navigationPending || navigator.state === 'loading') return;
-    const request = ++navigationRequest, token = navigationToken;
-    const context = location.origin + location.pathname;
-    separateBusy = true;
-    complete.disabled = earlier.disabled = separate.disabled = true;
-    status.textContent = '正在將本分頁移到獨立視窗…';
-    let address: import('./core').WindowReturn | null = null;
-    try {
-      const left = (screen as Screen & { availLeft?: number }).availLeft ?? 0;
-      const rightRoom = left + screen.availWidth - window.screenX - window.outerWidth;
-      const leftRoom = window.screenX - left;
-      const offset = rightRoom >= 200 ? 200 : leftRoom >= 200 ? -200 : 0;
-      address = await browser.runtime.sendMessage({ kind: 'collection:separate', context, offset }).catch(() => null);
-      if (!alive || request !== navigationRequest || token !== navigationToken || context !== location.origin + location.pathname) return;
-      if (!address) {
-        status.textContent = '無法移出分頁。請確認分頁未釘選、原視窗還有其他分頁，或使用「收集整段對話」。';
-        return;
-      }
-      await navigate(null);
-    } finally {
-      if (address) {
-        const returned = await browser.runtime.sendMessage({ kind: 'collection:return', ...address }).catch(() => false);
-        if (!returned && alive && !navigationPending) status.textContent += ' 未自動移回，請手動拖回分頁。';
-      }
-      separateBusy = false;
-      complete.disabled = earlier.disabled = separate.disabled = navigationPending;
     }
   }
   async function navigate(id: string | null): Promise<void> {

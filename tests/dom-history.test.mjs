@@ -33,14 +33,3 @@ test('direction follows imported IDs and return witnesses',()=>{
     assert.equal(adapter.direction(ids[10]),'newer');
   }
 });
-test('weighted lookup includes a long answer and discards estimates on epoch change',()=>{
-  const {ids,store,adapter,root,node}=fixture();
-  store.mounted.add(ids[0]);
-  adapter.nodes.set(ids[0],node);
-  adapter.setHistoryWeights(ids.map((_,i)=>i===2?100:10));
-  const seek=()=>adapter.rankJump(root,ids[6],[{node,ids:[ids[0]]}],'newer');
-  assert.equal(seek(),15000);
-  store.epoch++;
-  adapter.begin();
-  assert.equal(seek(),20000*6/11);
-});

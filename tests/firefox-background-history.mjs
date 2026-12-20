@@ -56,6 +56,8 @@ try {
   const initial=await info();
   console.log('initial',initial.mounted);
   assert.equal(initial.mounted,2);
+  assert.equal(await ui("return s.querySelector('#toc-complete').textContent"),'背景讀取');
+  assert.equal(await ui("return !!s.querySelector('#toc-separate')"),false);
   await click('#toc-complete');
   await driver.switchTo().window(work);
   await driver.wait(()=>calls===8,10000);
@@ -78,90 +80,5 @@ try {
   await click('#toc-complete');
   await driver.wait(async()=> (await info()).history.state==='access-denied',3000);
   assert.equal((await rows()).length,129);
-  // Only the latest 16 prompts occupy scroll space. Each visit to the
-  // upper edge adds 16 more, keeping the current prompt in view.
-  await js(`
-    const root=document.querySelector('main'), inner=document.createElement('div');
-    root.replaceChildren(inner);
-    let first=113;
-    function draw(){
-      inner.style.height=(129-first)*1000+'px';
-      const start=Math.min(127,first+Math.floor(root.scrollTop/1000));
-      inner.replaceChildren();
-      inner.style.position='relative';
-      for(let n=start;n<=start+1;n++){
-        const row=document.createElement('section');
-        row.dataset.turnKey='u'+n;
-        row.style.cssText='position:absolute;height:40px;top:'+(n-first)*1000+'px';
-        row.innerHTML='<div data-user-message-bubble>Prompt '+n+'</div>';
-        inner.append(row);
-      }
-    }
-    document.addEventListener('reset-tail',()=>{first=113;draw();root.scrollTop=15000;draw()});
-    root.style.overflowAnchor='none';
-    draw();root.scrollTop=15000;draw();
-    let busy=false;
-    root.addEventListener('scroll',()=>{
-      if(document.body.dataset.paging && first && root.scrollTop<2){
-        if(busy)return;
-        busy=true;
-        setTimeout(()=>{
-          first=Math.max(0,first-16);
-          draw();
-          if(document.body.dataset.paging==='late' && first){
-            setTimeout(()=>{root.scrollTop=1245;busy=false},110);
-          }else busy=false;
-        },80);
-        return;
-      }
-      if(first && root.scrollTop<2){
-        const delta=Math.min(16,first);
-        first-=delta;
-        inner.style.height=(129-first)*1000+'px';
-        root.scrollTop=delta*1000;
-      }
-      draw();
-    });
-  `);
-  await driver.sleep(350);
-  const stamp=await js('return performance.timeOrigin');
-  const start=Date.now();
-  await click('[data-entry-id="turn-key:user:u0"].entry');
-  await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt 0'"),15000);
-  const head=(await info()).navigation;
-  console.log('cold first',head.load,head.edgeBatches,Date.now()-start);
-  assert.equal(head.lastAttempt.method,'history-edge');
-  assert.ok(head.edgeBatches>=7 && head.load.steps<=3);
-  assert.equal(await js('return performance.timeOrigin'),stamp);
-  await js("document.dispatchEvent(new Event('reset-tail'))");
-  await driver.sleep(350);
-  for(const mode of ['fixed','late']){
-    await js("document.body.dataset.paging='"+mode+"'");
-    const started=Date.now();
-    await click('[data-entry-id="turn-key:user:u0"].entry');
-    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt 0'"),15000);
-    const nav=(await info()).navigation;
-    console.log(mode,nav.load,nav.edgeBatches,nav.edgeReentries,Date.now()-started);
-    assert.ok(nav.timings.some(t=>t.method==='history-edge'));
-    assert.ok(nav.timings.every(t=>t.method==='history-edge'||t.method==='align'));
-    if(mode==='fixed')assert.ok(nav.edgeReentries>=7);
-    assert.ok(nav.load.steps<=3);
-    assert.equal(await js('return performance.timeOrigin'),stamp);
-    await js("delete document.body.dataset.paging;document.dispatchEvent(new Event('reset-tail'))");
-    await driver.sleep(350);
-  }
-  for (const target of [4,121,35]) {
-    if (target===35) {
-      await js("const root=document.querySelector('main'); root.scrollTop+=250; root.querySelectorAll('section').forEach(s=>s.style.height='40px')");
-      await driver.sleep(250);
-    }
-    await ui("s.querySelectorAll('#toc-list [data-entry-id]')["+target+"].click()");
-    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation!=='loading'"),15000).catch(async e=>{console.log((await info()).navigation);throw e;});
-    const nav=(await info()).navigation;
-    console.log(target,nav.stopReason,nav.load,nav.lastAttempt?.method,nav.weightedJumps);
-    assert.equal(nav.stopReason,'located');
-    assert.ok(nav.load.steps<=(target===4?10:3));
-    assert.equal(await js("return document.querySelector('[data-chatgpt-toc-highlight]')?.textContent"),'Prompt '+target);
-  }
   console.log('PASS hidden paging, order, mounted count, scroll, explicit click, cancel and denial');
 } finally {await close();}

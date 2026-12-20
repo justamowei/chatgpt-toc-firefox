@@ -1,0 +1,12 @@
+# Firefox build and reviewer notes
+
+Use Node.js 24.12.0 and npm 11.6.2. From the extracted source directory run
+
+    npm ci --include=dev
+    npm run build:firefox
+
+Compare the contents of dist/firefox with the submitted add-on. The build uses esbuild to bundle local TypeScript into three scripts. No secrets or browser account are required for building.
+
+To test, open a saved conversation on https://chatgpt.com in a normal Firefox window while logged in. Click the toolbar action and open the directory with Shift+O. Select 背景讀取 to read the current conversation without scrolling. Select a prompt to locate its original message. 收集整段對話 is the alternative in-page scrolling collector.
+
+Background reading requires a user click. src/history.ts uses the existing ChatGPT session to request the current conversation via same-origin GET requests. The session token is used in memory and is never saved. The extension stores the prompt index and preferences in Firefox local storage. No third-party analytics or external processing service is used. The extension does not move tabs or resize windows.

@@ -1,4 +1,4 @@
-import { normalizeSettings, validMessage, validSettings, type Settings, type WindowReturn } from './core';
+import { normalizeSettings, validMessage, validSettings, type Settings } from './core';
 import { HOSTS, supported } from './config';
 import { CacheBroker, conversationContext } from './persistence';
 const cache = new CacheBroker(browser.storage.local);
@@ -48,63 +48,6 @@ function syncRegistration(): Promise<void> {
 function contentSender(sender: browser.runtime.MessageSender): boolean {
   return sender.id === browser.runtime.id && !!sender.tab && !sender.tab.incognito && sender.frameId === 0 && supported(sender.url);
 }
-// The content script holds the return address through event-page suspension.
-// A request can move only its own top-level tab, never an arbitrary tab ID.
-function bounds(w: browser.windows.Window): number[] {
-  return [w.left!, w.top!, w.width!, w.height!];
-}
-async function separateTab(id: number, context: string, offset: number) {
-  const tab = await browser.tabs.get(id);
-  if (tab.windowId === undefined || tab.index === undefined || tab.incognito || tab.pinned || !tab.url || conversationContext(tab.url) !== context) return null;
-  const source = await browser.windows.get(tab.windowId, { populate: true });
-  if (source.type !== 'normal' || source.incognito || !source.tabs?.some(t => t.id !== id && !t.hidden)) return null;
-  const current = await browser.tabs.get(id);
-  if (current.windowId !== tab.windowId || current.pinned || !current.url || conversationContext(current.url) !== context) return null;
-  if (source.state === 'maximized') offset = 0;
-  const separate = await browser.windows.create({
-    tabId: id, type: 'normal', width: source.width, height: source.height,
-    left: (source.left ?? 0) + offset, top: source.top,
-  });
-  if (separate.id === undefined) return null;
-  const address: WindowReturn = { origin: tab.windowId, separate: separate.id, index: current.index };
-  // Leave a visible strip without reflowing the conversation. Never resize
-  // a fullscreen window or change focus again when the user switches away.
-  if (!offset && source.focused && (source.state === 'normal' || source.state === 'maximized') &&
-      bounds(source).every(Number.isSafeInteger) && source.width! >= 920) {
-    const maximized = source.state === 'maximized';
-    try {
-      if (maximized) await browser.windows.update(tab.windowId, { state: 'normal' });
-      const work = await browser.windows.update(tab.windowId, {
-        left: source.left, top: source.top, width: source.width! - 200, height: source.height,
-      });
-      address.layout = [...bounds(source), ...bounds(work), Number(maximized)];
-    } catch {
-      if (maximized) await browser.windows.update(tab.windowId, { state: 'maximized' }).catch(() => {});
-    }
-  }
-  if (source.focused) await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
-  return address;
-}
-
-async function returnTab(id: number, address: WindowReturn) {
-  const { origin, separate, index } = address;
-  const source = await browser.windows.get(origin);
-  if (source.incognito || source.type !== 'normal' || origin === separate) return false;
-  const detached = await browser.windows.get(separate, { populate: true });
-  const tab = await browser.tabs.get(id);
-  // Respect manual moves and windows the user has repurposed.
-  if (detached.tabs?.length !== 1 || detached.tabs[0].id !== id || tab.windowId !== separate ||
-      tab.incognito || tab.pinned || !supported(tab.url)) return false;
-  const layout = address.layout;
-  if (layout && source.state === 'normal' && bounds(source).every((v, i) => v === layout[i + 4])) {
-    const [left, top, width, height] = layout;
-    await browser.windows.update(origin, layout[8] ? { state: 'maximized' } : { left, top, width, height }).catch(() => {});
-  }
-  await browser.tabs.move(id, { windowId: origin, index });
-  if (detached.focused) await browser.tabs.update(id, { active: true }).catch(() => {});
-  return true;
-}
-
 function optionsSender(sender: browser.runtime.MessageSender): boolean {
   return sender.id === browser.runtime.id && !sender.tab?.incognito && sender.url === browser.runtime.getURL('options.html');
 }
@@ -128,8 +71,6 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
   const page = contentSender(sender), options = optionsSender(sender);
   if (!page && !options) return undefined;
   if (page && sender.tab!.id !== undefined) {
-    if (message.kind === 'collection:separate') return separateTab(sender.tab!.id, message.context, message.offset).catch(() => null);
-    if (message.kind === 'collection:return') return returnTab(sender.tab!.id, message).catch(() => false);
   }
   if (message.kind === 'navigation:wait' && page) return new Promise<boolean>(resolve => setTimeout(() => resolve(true), message.ms));
   if (message.kind === 'settings:get') return settings();
