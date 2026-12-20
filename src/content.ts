@@ -44,7 +44,7 @@ function start(): Instance {
   function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
     const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
   }
-  function button(text: string, action: () => void, className = '', persistent = true): HTMLButtonElement {
+  function button(text: string, action: (event: MouseEvent) => void, className = '', persistent = true): HTMLButtonElement {
     const node = make('button', className, text); node.type = 'button'; node.addEventListener('click', action, persistent ? { signal: events.signal } : undefined); return node;
   }
   const css = make('style'); css.textContent = styles; shadow.append(css);
@@ -210,7 +210,7 @@ function start(): Instance {
         markList.contains(shadow.activeElement) ? shadow.activeElement.dataset.entryId : undefined;
       renderedRail = visible; railButtons.clear();
       const buttons = visible.map(entry => {
-        const mark = button('', () => { void navigate(entry.id); }, 'mark', false);
+        const mark = button('', event => { void navigate(entry.id, event.isTrusted); }, 'mark', false);
         mark.dataset.entryId = entry.id; mark.title = entry.text.slice(0, 180);
         mark.setAttribute('aria-label', `定位：${mark.title}`);
         mark.setAttribute('aria-current', String(entry.id === prompt)); railButtons.set(entry.id, mark);
@@ -263,7 +263,7 @@ function start(): Instance {
       for (const entry of entries) {
         rows.push(() => {
           const row = make('li');
-          const choice = button(entry.text.slice(0, 180), () => { void navigate(entry.id); }, 'entry', false);
+          const choice = button(entry.text.slice(0, 180), event => { void navigate(entry.id, event.isTrusted); }, 'entry', false);
           choice.dataset.entryId = entry.id; choice.title = entry.text; choice.disabled = !selectable(entry.id, entry.stable);
           choice.setAttribute('aria-current', String(entry.id === currentPrompt));
           listButtons.set(entry.id, choice); row.append(choice); return row;
@@ -443,7 +443,7 @@ function start(): Instance {
       complete.disabled = earlier.disabled = separate.disabled = navigationPending;
     }
   }
-  async function navigate(id: string | null): Promise<void> {
+  async function navigate(id: string | null, trusted = false): Promise<void> {
     if (!alive || clearing) return;
     observation.note(id === null ? 'collect-request' : 'navigate-request', id ?? undefined);
     refresh();
@@ -474,7 +474,7 @@ function start(): Instance {
     if (!alive || token !== navigationToken || epoch !== store.epoch) return;
     returnPosition = position; returnEpoch = epoch; render();
     delete host.dataset.restored;
-    adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined);
+    adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined, trusted && id !== null);
     targetWitness = entry ? { id: entry.id, text: entry.text } : null;
     const result = await navigator.run(id, id === null ? collectionSettings.collectionMinutes * 60_000 : undefined, entry?.stable === false);
     if (!alive || token !== navigationToken) return;

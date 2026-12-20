@@ -123,5 +123,56 @@ try {
     assert.ok(nav.load.steps<=(target===4?10:3));
     assert.equal(await js("return document.querySelector('[data-chatgpt-toc-highlight]')?.textContent"),'Prompt '+target);
   }
+  const stamp=await js('return performance.timeOrigin');
+  // Install synthetic React ancestry in the page world, not the add-on.
+  await js(`
+    const script=document.createElement('script');
+    script.textContent=arguments[0];
+    document.body.append(script);
+  `.replace('arguments[0]', JSON.stringify(`
+    const attach = () => {
+      const root=document.querySelector('main');
+      const props={conversationId:'${id}', entries:Array.from({length:129},(_,n)=>({turnKey:'key'+n,turn:{messageIds:['u'+n]}}))};
+      const go = n => {
+        document.body.dataset.nativeTarget=n;
+        root.scrollTop=(n-1)*1000;
+      };
+      const fiber={memoizedProps:props};
+      const mode=document.body.dataset.mode;
+      if(mode==='message') fiber.ref={current:{scrollToMessage:id=>go(+id.slice(1))}};
+      else props.turnListApi={scrollToKey:(key,pick,opts)=>{
+        if(mode==='delay'){
+          document.body.dataset.pending='yes';
+          setTimeout(()=>{if(!opts.signal.aborted)go(+key.slice(3))},700);
+          return;
+        }
+        if(opts.align==='top' && mode!=='noop') go(+key.slice(3));
+      }};
+      if(mode==='missing') props.entries=[];
+      if(mode==='wrong') props.conversationId='other';
+      if(mode==='ambiguous') props.entries.push(props.entries[65]);
+      for(const node of root.querySelectorAll('section'))node.__reactFiber$fixture=fiber;
+    };
+    document.addEventListener('fixture-attach', attach);
+  `)));
+  for(const [mode,target,expected] of [['key',85,'key-mounted'],['message',12,'message-mounted'],
+    ['missing',96,'missing'],['wrong',44,'unavailable'],['ambiguous',65,'ambiguous'],['noop',21,'key-no-mount']]){
+    await js("document.body.dataset.mode='"+mode+"';delete document.body.dataset.nativeTarget; document.dispatchEvent(new Event('fixture-attach'))");
+    await click('[data-entry-id="turn-key:user:u'+target+'"].entry');
+    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt "+target+"'"),8000);
+    const nav=(await info()).navigation;
+    console.log(mode,nav.nativeJump,nav.load.steps);
+    assert.equal(nav.nativeJump,expected);
+    if(expected.endsWith('-mounted')) assert.equal(nav.load.steps,0);
+    else assert.equal(await js('return document.body.dataset.nativeTarget'),null);
+    assert.equal(await js('return performance.timeOrigin'),stamp);
+  }
+  await js("document.body.dataset.mode='delay';document.dispatchEvent(new Event('fixture-attach'))");
+  await click('[data-entry-id="turn-key:user:u66"].entry');
+  await driver.wait(()=>js("return document.body.dataset.pending==='yes'"),2000);
+  await click('#toc-stop');
+  await driver.sleep(850);
+  assert.equal(await js('return document.body.dataset.nativeTarget'),null);
+  assert.equal(await ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation"),'cancelled');
   console.log('PASS hidden paging, order, mounted count, scroll, explicit click, cancel and denial');
 } finally {await close();}

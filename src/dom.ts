@@ -378,7 +378,60 @@ export class DomAdapter implements NavigationAdapter {
     this.geometry.observe(measured, this.store.ordered ? this.store.entries.map(e => e.id)
       : measured.filter(t => t.role === 'user').map(t => t.id), scroller.clientWidth);
   }
-  begin(waitMs?: number): void {
+  private nativeJump = 'off';
+  private nativeAttempts = 0;
+  private nativeExtent = 0;
+  private async tryTurn(target: string, messageId: string, signal: AbortSignal): Promise<boolean> {
+    const host = document.getElementById('chatgpt-toc-root');
+    if (!host) return false;
+    const ticket = crypto.randomUUID(), context = this.store.context;
+    host.dataset.jumpTicket = ticket;
+    const live = () => !signal.aborted && host.dataset.jumpTicket === ticket &&
+      location.origin + location.pathname === context;
+    this.nativeJump = 'pending';
+    const stop = () => {
+      if (host.dataset.jumpTicket !== ticket) return;
+      delete host.dataset.jumpTicket;
+      document.dispatchEvent(new Event('toc-stop-' + ticket));
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const status = await Promise.race([
+        browser.runtime.sendMessage({ kind: 'navigation:turn', context, messageId, ticket }),
+        new Promise<string>(resolve => { timer = setTimeout(() => resolve('timeout'), 700); }),
+      ]);
+      if (!live()) return false;
+      if (status !== 'key' && status !== 'message') {
+        this.nativeJump = status || 'unavailable';
+        return false;
+      }
+      const start = performance.now();
+      this.nativeJump = status + '-waiting';
+      while (live() && performance.now() - start < 1250) {
+        this.refresh();
+        if (!live()) return false;
+        if (this.canLocate(target)) {
+          this.nativeJump = status + '-mounted';
+          this.recordTiming('native-' + status, start, 'mounted');
+          return true;
+        }
+        await new Promise<void>(resolve => scheduleNavigationCheck(resolve, 40));
+      }
+      if (live()) this.nativeJump = status + '-no-mount';
+      return false;
+    } catch {
+      if (live()) this.nativeJump = 'failed';
+      return false;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+      stop();
+    }
+  }
+  begin(waitMs?: number, trusted = false): void {
+    this.nativeAttempts = 0; this.nativeExtent = 0;
+    this.nativeJump = trusted && this.store.hasHistoryOrder ? 'ready' : 'off';
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
     this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null;
     this.retriedEviction = false; this.timings = [];
@@ -399,7 +452,7 @@ export class DomAdapter implements NavigationAdapter {
     const root = this.scroller(this.nodes.values().next().value);
     return { scroll: { tag: root.tagName, marked: root.hasAttribute('data-scroll-root'), overflow: getComputedStyle(root).overflowY,
       client: root.clientHeight, width: root.clientWidth, height: root.scrollHeight, top: root.scrollTop, connected: root.isConnected },
-      historyOrder: this.store.hasHistoryOrder, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
+      nativeJump: this.nativeJump, nativeAttempts: this.nativeAttempts, historyOrder: this.store.hasHistoryOrder, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
       collection: this.collection ? 'head' : null, load: this.lastLoadReport, lastAttempt: this.lastAttempt, timings: this.timings };
   }
   private top(node: HTMLElement): number {
@@ -874,6 +927,16 @@ export class DomAdapter implements NavigationAdapter {
     if (signal.aborted) return false;
     const epoch = this.store.epoch, context = location.origin + location.pathname;
     if (this.store.context !== context) throw new Error('Conversation changed');
+    // Retry a missing server ID only after the page gains scroll space.
+    const extent = targetId && this.nativeJump !== 'off' ? this.scroller(this.nodes.values().next().value).scrollHeight : 0;
+    if (targetId && (this.nativeJump === 'ready' ||
+        (this.nativeJump === 'missing' && this.nativeAttempts < 4 && extent > this.nativeExtent + 400))) {
+      this.nativeExtent = extent; this.nativeAttempts++;
+      const messageId = this.store.historyMessageId(targetId);
+      this.nativeJump = 'unavailable';
+      if (messageId && await this.tryTurn(targetId, messageId, signal)) return true;
+      if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
+    }
     if (targetId === null && this.collection) direction = 'older';
     const root = this.scroller(this.nodes.values().next().value);
     const knownDirection = targetId === null ? null : this.directionHint(targetId, root);
