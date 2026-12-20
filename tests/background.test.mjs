@@ -188,3 +188,44 @@ test('malformed cache messages and incognito options cannot write settings or cl
   assert.equal(app.send({ kind: 'cache:clear' }, privateOptions), undefined);
   assert.equal(app.values.settings.auto, true);
 });
+
+test('separate collection moves only the caller and respects manual moves and other tabs', async () => {
+  const {mock,send,page,options,setTab}=await setup();
+  const tab={...page.tab,url:page.url,windowId:10,index:1};
+  const home={id:10,type:'normal',width:800,height:800,focused:true,tabs:[{id:2},tab]};
+  const second={id:11,type:'normal',tabs:[tab]};
+  const calls=[];
+  mock.windows={
+    get:async id=>id===10?home:second,
+    create:async args=>{calls.push(args);return second;},
+    update:async id=>{calls.push(id);},
+  };
+  mock.tabs.move=async (id,args)=>calls.push([id,args]);
+  const start={kind:'collection:separate',context:page.url};
+  const back={kind:'collection:return',origin:10,separate:11,index:1};
+  assert.equal(send(start,options),undefined);
+  assert.equal(send({...back,tabId:2}),undefined);
+  assert.equal(send({...back,index:-1}),undefined);
+  setTab({...tab,pinned:true});
+  assert.equal(await send(start),null);
+  setTab(tab);
+  assert.equal(await send({...start,context:page.url+'b'}),null);
+  home.tabs=[tab];
+  assert.equal(await send(start),null);
+  home.tabs.unshift({id:2});
+  assert.equal(calls.length,0);
+  assert.deepEqual(await send(start),{origin:10,separate:11,index:1});
+  assert.equal(calls[0].tabId,1);
+  assert.equal(calls[0].width,800);
+  assert.equal(calls[1],10);
+  assert.equal(await send(back),false);
+  setTab({...tab,windowId:11});
+  second.tabs.push({id:3});
+  assert.equal(await send(back),false);
+  second.tabs.pop();
+  home.incognito=true;
+  assert.equal(await send(back),false);
+  home.incognito=false;
+  assert.equal(await send(back),true);
+  assert.deepEqual(calls.slice(2),[[1,{windowId:10,index:1}]]);
+});

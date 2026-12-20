@@ -1,7 +1,7 @@
 {
   "name": "chatgpt-toc-firefox",
   "version": "0.3.10",
-  "tocRevision": "2026-12-07-v0310-r10",
+  "tocRevision": "2026-12-07-v0310-r11",
   "private": true,
   "type": "module",
   "scripts": {
@@ -20,6 +20,7 @@
     "test:firefox-addon-lifecycle": "node tests/firefox-addon-lifecycle.mjs",
     "test:firefox-renderers": "node tests/firefox-renderers.mjs",
     "test:firefox-seen-cache": "node tests/firefox-seen-cache.mjs",
+    "test:firefox-window": "node tests/firefox-window.mjs",
     "test:firefox-background-navigation": "node tests/firefox-background-navigation.mjs",
     "test:firefox-navigation-speed": "node tests/firefox-navigation-speed.mjs",
     "test:firefox-scroll-mechanism": "node tests/firefox-scroll-mechanism.mjs",

@@ -48,6 +48,38 @@ function syncRegistration(): Promise<void> {
 function contentSender(sender: browser.runtime.MessageSender): boolean {
   return sender.id === browser.runtime.id && !!sender.tab && !sender.tab.incognito && sender.frameId === 0 && supported(sender.url);
 }
+// The content script holds the return address through event-page suspension.
+// A request can move only its own top-level tab, never an arbitrary tab ID.
+async function separateTab(id: number, context: string) {
+  const tab = await browser.tabs.get(id);
+  if (tab.windowId === undefined || tab.index === undefined || tab.incognito || tab.pinned || !tab.url || conversationContext(tab.url) !== context) return null;
+  const source = await browser.windows.get(tab.windowId, { populate: true });
+  if (source.type !== 'normal' || source.incognito || !source.tabs?.some(t => t.id !== id && !t.hidden)) return null;
+  const current = await browser.tabs.get(id);
+  if (current.windowId !== tab.windowId || current.pinned || !current.url || conversationContext(current.url) !== context) return null;
+  const separate = await browser.windows.create({
+    tabId: id, type: 'normal', width: source.width, height: source.height,
+    left: (source.left ?? 0) + 48, top: source.top,
+  });
+  if (separate.id === undefined) return null;
+  if (source.focused) await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  return { origin: tab.windowId, separate: separate.id, index: current.index };
+}
+
+async function returnTab(id: number, address: { origin: number; separate: number; index: number }) {
+  const { origin, separate, index } = address;
+  const source = await browser.windows.get(origin);
+  if (source.incognito || source.type !== 'normal' || origin === separate) return false;
+  const detached = await browser.windows.get(separate, { populate: true });
+  const tab = await browser.tabs.get(id);
+  // Respect manual moves and windows the user has repurposed.
+  if (detached.tabs?.length !== 1 || detached.tabs[0].id !== id || tab.windowId !== separate ||
+      tab.incognito || tab.pinned || !supported(tab.url)) return false;
+  await browser.tabs.move(id, { windowId: origin, index });
+  if (detached.focused) await browser.tabs.update(id, { active: true }).catch(() => {});
+  return true;
+}
+
 function optionsSender(sender: browser.runtime.MessageSender): boolean {
   return sender.id === browser.runtime.id && !sender.tab?.incognito && sender.url === browser.runtime.getURL('options.html');
 }
@@ -70,6 +102,10 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
   if (!validMessage(message)) return undefined;
   const page = contentSender(sender), options = optionsSender(sender);
   if (!page && !options) return undefined;
+  if (page && sender.tab!.id !== undefined) {
+    if (message.kind === 'collection:separate') return separateTab(sender.tab!.id, message.context).catch(() => null);
+    if (message.kind === 'collection:return') return returnTab(sender.tab!.id, message).catch(() => false);
+  }
   if (message.kind === 'navigation:wait' && page) return new Promise<boolean>(resolve => setTimeout(() => resolve(true), message.ms));
   if (message.kind === 'settings:get') return settings();
   if ((message.kind === 'cache:get' || message.kind === 'cache:clear-page') && page && sender.tab!.id !== undefined) {
