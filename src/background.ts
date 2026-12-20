@@ -1,4 +1,3 @@
-import { jumpInPage } from './native-navigation';
 import { normalizeSettings, validMessage, validSettings, type Settings, type WindowReturn } from './core';
 import { HOSTS, supported } from './config';
 import { CacheBroker, conversationContext } from './persistence';
@@ -129,20 +128,6 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
   const page = contentSender(sender), options = optionsSender(sender);
   if (!page && !options) return undefined;
   if (page && sender.tab!.id !== undefined) {
-    if (message.kind === 'navigation:turn') {
-      const tabId = sender.tab!.id;
-      return browser.tabs.get(tabId).then(async tab => {
-        // The sender URL can predate a same-document conversation change.
-        if (tab.incognito || !tab.url || conversationContext(tab.url) !== message.context) return 'tab-mismatch';
-        const results = await browser.scripting.executeScript({
-          target: { tabId, frameIds: [0] }, world: 'MAIN',
-          func: jumpInPage, args: [message.context, message.messageId, message.ticket],
-        });
-        const value = results[0]?.result;
-        return typeof value === 'string' && ['key','message','direct','missing','ambiguous','no-fiber','no-current-root','no-conversation','no-entries','no-controller','scan-limit','failed'].includes(value)
-          ? value : 'failed';
-      }).catch(() => 'failed');
-    }
     if (message.kind === 'collection:separate') return separateTab(sender.tab!.id, message.context, message.offset).catch(() => null);
     if (message.kind === 'collection:return') return returnTab(sender.tab!.id, message).catch(() => false);
   }

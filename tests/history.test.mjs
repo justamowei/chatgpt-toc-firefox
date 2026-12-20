@@ -49,7 +49,7 @@ test('HIST-01: 200 prompts are read in exact chronological order with only fixed
     assert.equal(new URL(requested).origin, 'https://chatgpt.com'); assert.equal(init.method, 'GET'); assert.equal(init.credentials, 'same-origin');
     assert.equal(init.mode, 'same-origin'); assert.equal(init.redirect, 'error'); assert.equal(init.cache, 'no-store');
   }
-  assert.deepEqual(Object.keys(snapshot).sort(), ['branch', 'conversation', 'entries', 'exhausted', 'messageIds', 'messages', 'pages', 'revisionVerified', 'screenVerified', 'source'].sort());
+  assert.deepEqual(Object.keys(snapshot).sort(), ['branch', 'conversation', 'entries', 'exhausted', 'messageIds', 'messages', 'pages', 'revisionVerified', 'screenVerified', 'source', 'turnWeights'].sort());
   assert.ok(!JSON.stringify(snapshot).includes(token));
 });
 
@@ -199,4 +199,11 @@ test('HIST-18: newest must not advertise unread newer pages; older has_next=true
   const {snapshot}=await run([newest,older,newest]);assert.deepEqual(snapshot.entries.map(e=>e.id),['u1','u2']);
   const head=page();head.page_info.has_next_page=false;
   const changed=page();changed.page_info.has_next_page=true;await reject([head,changed],'changed');
+});
+
+test('history estimates turn size from visible answers without indexing answer text',async()=>{
+  const p=page([msg('u1'),msg('a1','assistant','x'.repeat(840)),msg('u2'),msg('a2','assistant','字'.repeat(84))]);
+  const {snapshot}=await run([p,p]);
+  assert.deepEqual(snapshot.turnWeights,[18,10]);
+  assert.ok(!JSON.stringify(snapshot).includes('x'.repeat(100)));
 });

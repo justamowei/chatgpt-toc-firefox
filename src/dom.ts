@@ -7,7 +7,7 @@ import { textVersion } from './native-navigation';
 export type Direction = 'older' | 'newer';
 type ReportMotion = (phase: 'jump' | 'search', direction: Direction | null) => void;
 type MountedWindow = { node: HTMLElement; ids: string[] }[];
-type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump' | 'history-head'; top: number };
+type Jump = { method: 'message-anchor' | 'measured-jump' | 'rank-jump' | 'history-edge'; top: number };
 type RankProbe = { root: HTMLElement; extent: number; width: number; height: number; samples: Map<string, number>; requests: number[]; best?: number; expansions?: number };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
 const mountSelector = turnScopeSelector + ', [data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"]';
@@ -73,6 +73,15 @@ export class DomAdapter implements NavigationAdapter {
   private geometryRoot: HTMLElement | null = null;
   private triedMeasuredJump = false;
   private triedMessageAnchor = false;
+  private historyScale?: { epoch: number; ids: string[]; offsets: number[] };
+  private edgeBatches = 0;
+  private weightedJumps = 0;
+  setHistoryWeights(weights: number[]): void {
+    const ids = this.store.entries.filter(e => e.stable).map(e => e.id);
+    const offsets = [0];
+    for (const weight of weights) offsets.push(offsets[offsets.length - 1] + weight);
+    this.historyScale = ids.length === weights.length ? { epoch: this.store.epoch, ids, offsets } : undefined;
+  }
   private rankProbe: RankProbe | 'done' | null = null;
   private adjacent = new Map<string, string>();
   private answerPrompts = new Map<string, string>();
@@ -378,63 +387,9 @@ export class DomAdapter implements NavigationAdapter {
     this.geometry.observe(measured, this.store.ordered ? this.store.entries.map(e => e.id)
       : measured.filter(t => t.role === 'user').map(t => t.id), scroller.clientWidth);
   }
-  private nativeJump = 'off';
-  private nativeAttempts = 0;
-  private nativeExtent = 0;
-  private headExtent = 0;
-  private async tryTurn(target: string, messageId: string, signal: AbortSignal): Promise<boolean> {
-    const host = document.getElementById('chatgpt-toc-root');
-    if (!host) return false;
-    const ticket = crypto.randomUUID(), context = this.store.context;
-    host.dataset.jumpTicket = ticket;
-    const live = () => !signal.aborted && host.dataset.jumpTicket === ticket &&
-      location.origin + location.pathname === context;
-    this.nativeJump = 'pending';
-    const stop = () => {
-      if (host.dataset.jumpTicket !== ticket) return;
-      delete host.dataset.jumpTicket;
-      document.dispatchEvent(new Event('toc-stop-' + ticket));
-    };
-    signal.addEventListener('abort', stop, { once: true });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const status = await Promise.race([
-        browser.runtime.sendMessage({ kind: 'navigation:turn', context, messageId, ticket }),
-        new Promise<string>(resolve => { timer = setTimeout(() => resolve('timeout'), 700); }),
-      ]);
-      if (!live()) return false;
-      if (status !== 'key' && status !== 'message' && status !== 'direct') {
-        this.nativeJump = status || 'no-response';
-        return false;
-      }
-      const start = performance.now();
-      this.nativeJump = status + '-waiting';
-      while (live() && performance.now() - start < 1250) {
-        this.refresh();
-        if (!live()) return false;
-        if (this.canLocate(target)) {
-          this.nativeJump = status + '-mounted';
-          this.recordTiming('native-' + status, start, 'mounted');
-          return true;
-        }
-        await new Promise<void>(resolve => scheduleNavigationCheck(resolve, 40));
-      }
-      if (live()) this.nativeJump = status + '-no-mount';
-      return false;
-    } catch {
-      if (live()) this.nativeJump = 'failed';
-      return false;
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', stop);
-      stop();
-    }
-  }
-  begin(waitMs?: number, trusted = false): void {
-    this.nativeAttempts = 0; this.nativeExtent = 0; this.headExtent = 0;
-    this.nativeJump = trusted && this.store.hasHistoryOrder ? 'ready' : 'off';
+  begin(waitMs?: number): void {
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
-    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null;
+    this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null; this.edgeBatches = 0; this.weightedJumps = 0;
     this.retriedEviction = false; this.timings = [];
     this.lastAttempt = null; this.lastLoadReport = { phase: waitMs !== undefined ? 'head' : 'scan', added: 0, steps: 0 };
     this.collection = waitMs !== undefined ? { waitMs, boundary: new CollectionBoundaryWitness(), lastRenderActivity: -Infinity } : null;
@@ -453,7 +408,7 @@ export class DomAdapter implements NavigationAdapter {
     const root = this.scroller(this.nodes.values().next().value);
     return { scroll: { tag: root.tagName, marked: root.hasAttribute('data-scroll-root'), overflow: getComputedStyle(root).overflowY,
       client: root.clientHeight, width: root.clientWidth, height: root.scrollHeight, top: root.scrollTop, connected: root.isConnected },
-      nativeJump: this.nativeJump, nativeAttempts: this.nativeAttempts, historyOrder: this.store.hasHistoryOrder, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
+      historyOrder: this.store.hasHistoryOrder, edgeBatches: this.edgeBatches, weightedJumps: this.weightedJumps, prompts: { ...this.promptRecognition }, geometry: this.geometry.diagnostic(), adjacentWitnesses: this.adjacent.size,
       collection: this.collection ? 'head' : null, load: this.lastLoadReport, lastAttempt: this.lastAttempt, timings: this.timings };
   }
   private top(node: HTMLElement): number {
@@ -835,7 +790,13 @@ export class DomAdapter implements NavigationAdapter {
       const rank = ranks.get(promptId);
       return rank === undefined ? [] : [{ rank, top }];
     });
-    const estimated = estimateRankTop(target, segment.ids.length, extent, samples);
+    const scale = this.historyScale;
+    const weights = history && scale?.epoch === this.store.epoch && scale.ids.length === segment.ids.length &&
+      segment.ids.every((key, i) => key === scale.ids[i]) ? scale.offsets : null;
+    const estimated = weights
+      ? estimateRankTop(weights[target], weights[segment.ids.length], extent,
+          samples.map(s => ({ rank: weights[s.rank], top: s.top })))
+      : estimateRankTop(target, segment.ids.length, extent, samples);
     if (estimated === null) return null;
     // A global average can sail over several short replies near the target.
     // Limit the final approach to the spacing of live consecutive prompts.
@@ -846,10 +807,14 @@ export class DomAdapter implements NavigationAdapter {
       const edge = Math.min(...currentRanks);
       const y = probe.samples.get(segment.ids[edge])!;
       const tailPitch = (extent - y) / (segment.ids.length - edge);
+      if (weights && segment.ids.length - edge >= 6 && !samples.some(s => s.rank <= target)) {
+        const unit = (extent - y) / (weights[segment.ids.length] - weights[edge]);
+        if (unit > 0 && y < weights[edge] * unit * .8) approach = y - unit * (weights[edge] - weights[target]);
+      }
       const adjacentTop = probe.samples.get(segment.ids[edge + 1]);
       const pitch = adjacentTop !== undefined && currentRanks.includes(edge + 1)
         ? Math.min(tailPitch, adjacentTop - y) : tailPitch;
-      if (pitch > 0 && y < edge * pitch * .8 && !samples.some(s => s.rank <= target)) {
+      if ((!weights || segment.ids.length - edge < 6) && pitch > 0 && y < edge * pitch * .8 && !samples.some(s => s.rank <= target)) {
         approach = Math.min(approach, y - distance * pitch);
       }
     }
@@ -876,6 +841,7 @@ export class DomAdapter implements NavigationAdapter {
     const minMove = knownDirection && probe.requests.length ? height / 4 : height;
     if (Math.abs(delta) < minMove || (knownDirection && (delta < 0 ? 'older' : 'newer') !== knownDirection) ||
       probe.requests.some(previous => Math.abs(previous - top) < Math.min(minMove, height / 2))) return null;
+    if (weights) this.weightedJumps++;
     probe.requests.push(top);
     return top;
   }
@@ -899,17 +865,13 @@ export class DomAdapter implements NavigationAdapter {
   private planJump(root: HTMLElement, target: string | null, window: MountedWindow, direction: Direction,
     hasGap: boolean, knownDirection: Direction | null): Jump | null {
     if (target === null || !this.store.canSeek(target) || this.returnWitness?.id === target) return null;
+    if (this.store.hasHistoryOrder && this.store.ordered && !hasGap && root.scrollTop > 2 &&
+        direction === 'older' && this.store.entries[0]?.id === target && this.edgeBatches < 100) {
+      return { method: 'history-edge', top: 0 };
+    }
     const anchor = this.messageAnchor(root, target, window);
     if (anchor !== null) return { method: 'message-anchor', top: anchor };
     if (hasGap) return null;
-    // The first history prompt has a known boundary even when the page
-    // only has the newest batch. Revisit zero only after the range grows.
-    if (direction === 'older' && this.store.ordered && this.store.entries[0]?.id === target &&
-        this.store.historyMessageId(target) && root.scrollTop > 2 &&
-        root.scrollHeight > this.headExtent + 2 && window.length) {
-      this.headExtent = root.scrollHeight;
-      return { method: 'history-head', top: 0 };
-    }
     const measured = this.measuredJump(root, target, direction);
     if (measured !== null) return { method: 'measured-jump', top: measured };
     const rank = this.rankJump(root, target, window, knownDirection);
@@ -936,16 +898,6 @@ export class DomAdapter implements NavigationAdapter {
     if (signal.aborted) return false;
     const epoch = this.store.epoch, context = location.origin + location.pathname;
     if (this.store.context !== context) throw new Error('Conversation changed');
-    // Retry a missing server ID only after the page gains scroll space.
-    const extent = targetId && this.nativeJump !== 'off' ? this.scroller(this.nodes.values().next().value).scrollHeight : 0;
-    if (targetId && (this.nativeJump === 'ready' ||
-        (['missing','no-controller','no-entries','no-conversation','no-fiber','no-current-root'].includes(this.nativeJump) && this.nativeAttempts < 4 && extent > this.nativeExtent + 400))) {
-      this.nativeExtent = extent; this.nativeAttempts++;
-      const messageId = this.store.historyMessageId(targetId);
-      this.nativeJump = 'no-message-id';
-      if (messageId && await this.tryTurn(targetId, messageId, signal)) return true;
-      if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
-    }
     if (targetId === null && this.collection) direction = 'older';
     const root = this.scroller(this.nodes.values().next().value);
     const knownDirection = targetId === null ? null : this.directionHint(targetId, root);
@@ -1027,6 +979,7 @@ export class DomAdapter implements NavigationAdapter {
       }
       return await new Promise<boolean>(resolve => {
         const started = performance.now();
+        let edgeHeight = attempt.heightBefore;
         let cancelPoll: (() => void) | undefined, pollDue = 0, nudged = false, finished = false, lastNudgeAt = 0;
         let changedSince = started, last = beforeSignature;
         const finish = (progress: boolean, outcome = progress ? 'advanced' : 'stalled') => {
@@ -1042,6 +995,19 @@ export class DomAdapter implements NavigationAdapter {
           const currentRoot = this.scroller(this.nodes.values().next().value), current = this.frontier(currentRoot), currentSignature = signature(current);
           attempt.after = currentRoot.scrollTop; attempt.heightAfter = currentRoot.scrollHeight;
           attempt.replaced ||= currentRoot !== root || !root.isConnected;
+          // A prepend moves both scrollTop and height by the inserted block.
+          // Stay in this batch, without waiting for intermediate rows to settle.
+          if (jump?.method === 'history-edge' && currentRoot === root && root.isConnected &&
+              targetId && !this.mounted(targetId) && this.store.hasHistoryOrder && this.store.ordered &&
+              this.store.entries[0]?.id === targetId && this.edgeBatches < 100 &&
+              root.scrollTop > 2 && root.scrollHeight > edgeHeight + 2 &&
+              Math.abs(root.scrollHeight - edgeHeight - root.scrollTop) <= 4) {
+            this.edgeBatches++;
+            edgeHeight = root.scrollHeight;
+            this.scrollConversation(root, 0, true);
+            if (performance.now() - started > Math.min(1200, timeout - 300)) { finish(true, 'prepended'); return; }
+            schedulePoll(16); return;
+          }
           const added = this.store.entries.filter(e => e.stable && !before.has(e.id)).length;
           const now = performance.now(), elapsed = now - started;
           if (currentSignature !== last) { last = currentSignature; changedSince = performance.now(); }
@@ -1102,7 +1068,7 @@ export class DomAdapter implements NavigationAdapter {
           }
           // Prepending can preserve exactly the same mounted IDs and
           // shift the viewport by the inserted height. Replan from there.
-          if ((jump?.method === 'rank-jump' || jump?.method === 'history-head') && this.store.hasHistoryOrder && jump.top === 0 &&
+          if (jump?.method === 'rank-jump' && this.store.hasHistoryOrder && jump.top === 0 &&
               currentRoot === root && current.length && elapsed >= 100 &&
               root.scrollTop > root.clientHeight && root.scrollHeight > attempt.heightBefore + root.clientHeight &&
               Math.abs(root.scrollHeight - attempt.heightBefore - root.scrollTop) <= 3) {

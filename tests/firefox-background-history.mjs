@@ -97,8 +97,7 @@ try {
         inner.append(row);
       }
     }
-    document.addEventListener('fixture-first',()=>{first=0;draw();root.scrollTop=0;draw()});
-    document.addEventListener('fixture-last',()=>{first=113;draw();root.scrollTop=15000;draw()});
+    document.addEventListener('reset-tail',()=>{first=113;draw();root.scrollTop=15000;draw()});
     root.style.overflowAnchor='none';
     draw();root.scrollTop=15000;draw();
     root.addEventListener('scroll',()=>{
@@ -112,74 +111,16 @@ try {
     });
   `);
   await driver.sleep(350);
-  // Cold target is absent from entries. Only the ID handle can load it.
-  const initialStamp=await js('return performance.timeOrigin');
-  await js(`
-    const script=document.createElement('script');
-    script.textContent=arguments[0];
-    document.body.append(script);
-  `.replace('arguments[0]', JSON.stringify(`
-    (() => {
-      const root=document.querySelector('main');
-      const props={conversationId:'${id}',entries:[{turnKey:'last',turn:{messageIds:['u128']}}],
-        turnListApi:{scrollToKey(){document.body.dataset.wrongKey='yes'}}};
-      const fiber={memoizedProps:props,ref:{current:{scrollToMessage(id){
-        if(id==='u0')document.dispatchEvent(new Event('fixture-first'));
-      }}}};
-      root.__reactFiber$partial=fiber;
-      document.addEventListener('fixture-key-only',()=>delete fiber.ref);
-      document.addEventListener('fixture-remove',()=>delete root.__reactFiber$partial);
-    })();
-  `)));
-  for(const kind of ['direct-mounted','missing']){
-    await click('[data-entry-id="turn-key:user:u0"].entry');
-    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt 0'"),15000);
-    const nav=(await info()).navigation;
-    console.log('last to first',nav.nativeJump,nav.load.steps,nav.lastAttempt?.method);
-    assert.equal(nav.nativeJump,kind);
-    if(kind==='direct-mounted') assert.equal(nav.load.steps,0);
-    else {assert.equal(nav.lastAttempt.method,'history-head');assert.ok(nav.load.steps<=9);}
-    assert.equal(await js('return performance.timeOrigin'),initialStamp);
-    assert.equal(await js('return document.body.dataset.wrongKey'),null);
-    await js("document.dispatchEvent(new Event('fixture-key-only'));document.dispatchEvent(new Event('fixture-last'))");
-    await driver.sleep(350);
-  }
-  await js("document.dispatchEvent(new Event('fixture-remove'))");
-  // The controller lives on a
-  // sibling of the visible rows, reachable only from the committed root.
-  const coldStamp=await js("return performance.timeOrigin");
-  await js(`
-    const script=document.createElement('script');
-    script.textContent=${JSON.stringify(`
-      (() => {
-        const main=document.querySelector('main');
-        const old={}, committed={};
-        old.alternate=committed; old.stateNode={current:committed};
-        const row={return:committed};
-        const list={return:committed,memoizedProps:{
-          conversationId:'${id}',
-          entries:[{turnKey:'cold',turn:{messageIds:['u117']}}],
-          turnListApi:{scrollToKey(key){
-            if(key==='cold') main.scrollTop=4000;
-          }}
-        }};
-        committed.child=row;row.sibling=list;
-        main.__reactFiber$cold={return:old};
-        main.querySelector('section').__reactFiber$cold={return:old};
-        document.addEventListener('detach-cold',()=>delete main.__reactFiber$cold);
-      })()
-    `)};
-    document.body.append(script);
-  `);
-  await click('[data-entry-id="turn-key:user:u117"].entry');
-  await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located'"),10000);
-  const cold=(await info()).navigation;
-  console.log('cold sibling',cold.nativeJump,cold.load.steps);
-  assert.equal(cold.nativeJump,'key-mounted');
-  assert.equal(cold.load.steps,0);
-  assert.equal(await js("return performance.timeOrigin"),coldStamp);
-  assert.equal(await js("return document.querySelector('[data-chatgpt-toc-highlight]')?.textContent"),'Prompt 117');
-  await js("document.dispatchEvent(new Event('detach-cold'));document.querySelector('main').scrollTop=15000");
+  const stamp=await js('return performance.timeOrigin');
+  const start=Date.now();
+  await click('[data-entry-id="turn-key:user:u0"].entry');
+  await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt 0'"),15000);
+  const head=(await info()).navigation;
+  console.log('cold first',head.load,head.edgeBatches,Date.now()-start);
+  assert.equal(head.lastAttempt.method,'history-edge');
+  assert.ok(head.edgeBatches>=7 && head.load.steps<=3);
+  assert.equal(await js('return performance.timeOrigin'),stamp);
+  await js("document.dispatchEvent(new Event('reset-tail'))");
   await driver.sleep(350);
   for (const target of [4,121,35]) {
     if (target===35) {
@@ -189,62 +130,10 @@ try {
     await ui("s.querySelectorAll('#toc-list [data-entry-id]')["+target+"].click()");
     await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation!=='loading'"),15000).catch(async e=>{console.log((await info()).navigation);throw e;});
     const nav=(await info()).navigation;
-    console.log(target,nav.stopReason,nav.load,nav.lastAttempt?.method);
+    console.log(target,nav.stopReason,nav.load,nav.lastAttempt?.method,nav.weightedJumps);
     assert.equal(nav.stopReason,'located');
     assert.ok(nav.load.steps<=(target===4?10:3));
     assert.equal(await js("return document.querySelector('[data-chatgpt-toc-highlight]')?.textContent"),'Prompt '+target);
   }
-  const stamp=await js('return performance.timeOrigin');
-  // Install synthetic React ancestry in the page world, not the add-on.
-  await js(`
-    const script=document.createElement('script');
-    script.textContent=arguments[0];
-    document.body.append(script);
-  `.replace('arguments[0]', JSON.stringify(`
-    const attach = () => {
-      const root=document.querySelector('main');
-      const props={conversationId:'${id}', entries:Array.from({length:129},(_,n)=>({turnKey:'key'+n,turn:{messageIds:['u'+n]}}))};
-      const go = n => {
-        document.body.dataset.nativeTarget=n;
-        root.scrollTop=(n-1)*1000;
-      };
-      const fiber={memoizedProps:props};
-      const mode=document.body.dataset.mode;
-      if(mode==='message' || mode==='direct-noop') fiber.ref={current:{scrollToMessage:id=>go(+id.slice(1))}};
-      else props.turnListApi={scrollToKey:(key,pick,opts)=>{
-        if(mode==='delay'){
-          document.body.dataset.pending='yes';
-          setTimeout(()=>{if(!opts.signal.aborted)go(+key.slice(3))},700);
-          return;
-        }
-        if(opts.align==='top' && mode!=='noop') go(+key.slice(3));
-      }};
-      if(mode==='direct-noop'){props.entries=[];fiber.ref.current.scrollToMessage=()=>{};}
-      if(mode==='missing') props.entries=[];
-      if(mode==='wrong') props.conversationId='other';
-      if(mode==='ambiguous') props.entries.push(props.entries[65]);
-      for(const node of root.querySelectorAll('section'))node.__reactFiber$fixture=fiber;
-    };
-    document.addEventListener('fixture-attach', attach);
-  `)));
-  for(const [mode,target,expected] of [['key',85,'key-mounted'],['message',12,'message-mounted'],
-    ['direct-noop',78,'direct-no-mount'],['missing',96,'missing'],['wrong',44,'no-conversation'],['ambiguous',65,'ambiguous'],['noop',21,'key-no-mount']]){
-    await js("document.body.dataset.mode='"+mode+"';delete document.body.dataset.nativeTarget; document.dispatchEvent(new Event('fixture-attach'))");
-    await click('[data-entry-id="turn-key:user:u'+target+'"].entry');
-    await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt "+target+"'"),8000);
-    const nav=(await info()).navigation;
-    console.log(mode,nav.nativeJump,nav.load.steps);
-    assert.equal(nav.nativeJump,expected);
-    if(expected.endsWith('-mounted')) assert.equal(nav.load.steps,0);
-    else assert.equal(await js('return document.body.dataset.nativeTarget'),null);
-    assert.equal(await js('return performance.timeOrigin'),stamp);
-  }
-  await js("document.body.dataset.mode='delay';document.dispatchEvent(new Event('fixture-attach'))");
-  await click('[data-entry-id="turn-key:user:u66"].entry');
-  await driver.wait(()=>js("return document.body.dataset.pending==='yes'"),2000);
-  await click('#toc-stop');
-  await driver.sleep(850);
-  assert.equal(await js('return document.body.dataset.nativeTarget'),null);
-  assert.equal(await ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation"),'cancelled');
   console.log('PASS hidden paging, order, mounted count, scroll, explicit click, cancel and denial');
 } finally {await close();}

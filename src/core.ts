@@ -171,11 +171,6 @@ export class IndexStore {
   // Restored IDs require a live body witness independently of saved ordering.
   // Neither identity recovery nor ordering supplies a completeness proof.
   readonly recoveredIds = new Set<string>();
-  private historyPrefix = '';
-  historyMessageId(id: string): string | null {
-    return this.hasHistoryOrder && this.canSeek(id) && id.startsWith(this.historyPrefix)
-      ? id.slice(this.historyPrefix.length) : null;
-  }
   private historyEpoch = -1;
   get hasHistoryOrder(): boolean { return this.historyEpoch === this.epoch; }
   private seekableIds = new Set<string>();
@@ -346,7 +341,7 @@ export class IndexStore {
     const stable = draft.entries.filter(e => e.stable);
     if (stable.length !== entries.length || stable.some((e, i) => e.id !== entries[i].id)) return 'conflict';
     Object.assign(this, draft);
-    this.historyEpoch = this.epoch; this.historyPrefix = prefix;
+    this.historyEpoch = this.epoch;
     return 'ok';
   }
   private applyEdit(edit: Snapshot['submittedEdit'], items: Map<string, Entry>): boolean {
@@ -748,7 +743,6 @@ export interface WindowReturn {
   layout?: number[];
 }
 export type RuntimeMessage =
-  { kind: 'navigation:turn'; context: string; messageId: string; ticket: string } |
   { kind: 'collection:separate'; context: string; offset: number } |
   ({ kind: 'collection:return' } & WindowReturn) |
   { kind: 'navigation:wait'; ms: number } | { kind: 'settings:get' } | { kind: 'settings:set'; expanded: boolean } | { kind: 'auto:set'; enabled: boolean } | { kind: 'collection:set'; minutes: number; waitMinutes?: number } | { kind: 'options:open' } |
@@ -762,10 +756,6 @@ export function validMessage(value: unknown): value is RuntimeMessage {
     (exactKeys(v, ['kind', 'origin', 'separate', 'index', 'layout']) && Array.isArray(v.layout) && v.layout.length === 9 &&
       v.layout.every(Number.isSafeInteger) && [0, 1].includes(v.layout[8]))) &&
     [v.origin, v.separate, v.index].every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
-  if (v.kind === 'navigation:turn') return exactKeys(v, ['kind', 'context', 'messageId', 'ticket']) &&
-    typeof v.context === 'string' && v.context.length <= 2048 &&
-    typeof v.messageId === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(v.messageId) &&
-    typeof v.ticket === 'string' && /^[a-f0-9-]{36}$/.test(v.ticket);
   if (v.kind === 'navigation:wait') return exactKeys(v, ['kind', 'ms']) && typeof v.ms === 'number' && Number.isInteger(v.ms) && v.ms >= 16 && v.ms <= 240;
   if (v.kind === 'settings:get' || v.kind === 'options:open' || v.kind === 'cache:clear') return keys.length === 1;
   if (v.kind === 'cache:get' || v.kind === 'cache:clear-page') return keys.length === 2 && typeof v.context === 'string' && v.context.length <= 2048;

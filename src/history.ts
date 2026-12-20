@@ -9,6 +9,7 @@ export interface HistorySnapshot {
   branch: string;
   source: 'paginated-api' | 'legacy-api';
   entries: HistoryEntry[];
+  turnWeights: number[];
   messageIds: string[];
   messages: { id: string; role: 'user' | 'assistant' }[];
   pages: number;
@@ -32,7 +33,7 @@ export class HistoryError extends Error {
   constructor(public readonly code: HistoryErrorCode, public readonly detail?: 'page-bytes' | 'total-bytes') { super(`History ${code}`); this.name = 'HistoryError'; }
 }
 type JsonRecord = Record<string, unknown>;
-interface ApiMessage { id: string; role: string; visible: boolean; text: string; screenText: string; signature: string; parent?: string | null; }
+interface ApiMessage { lines: number; id: string; role: string; visible: boolean; text: string; screenText: string; signature: string; parent?: string | null; }
 interface Page { messages: ApiMessage[]; previous: boolean; next?: boolean; cursor: string | null; revision: string; hasRevision: boolean; }
 const uuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const path = new RegExp(`^/(?:g/[A-Za-z0-9_-]+/)?c/(${uuid})/?$`);
@@ -116,7 +117,19 @@ function message(value: unknown, limits: HistoryLimits): ApiMessage {
     parent = p === null ? null : identifier(p);
     if (Object.hasOwn(m, 'parent') && Object.hasOwn(m, 'parent_id') && m.parent !== m.parent_id) fail('schema');
   }
-  return { id, role: role as string, visible, text, screenText, signature: canonical(m), ...(parent !== undefined ? { parent } : {}) };
+  // Approximate wrapped lines without retaining answer text in the index.
+  let lines = 0;
+  if (visible && Array.isArray(content.parts)) for (const part of content.parts) {
+    if (typeof part !== 'string') continue;
+    let cells = 0;
+    for (let i = 0; i < part.length; i++) {
+      const code = part.charCodeAt(i);
+      if (code === 10) { lines += Math.max(1, Math.ceil(cells / 84)); cells = 0; }
+      else cells += code > 255 ? 2 : 1;
+    }
+    lines += Math.max(1, Math.ceil(cells / 84));
+  }
+  return { lines, id, role: role as string, visible, text, screenText, signature: canonical(m), ...(parent !== undefined ? { parent } : {}) };
 }
 function revision(payload: JsonRecord, conversation: string): { revision: string; hasRevision: boolean } {
   for (const key of ['conversation_id', 'id']) if (payload[key] !== undefined && (typeof payload[key] !== 'string' || payload[key].toLowerCase() !== conversation.toLowerCase())) fail('changed');
@@ -300,7 +313,12 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
     const entries: HistoryEntry[] = visible.filter(m => m.role === 'user').map(m => ({ id: m.id, text: m.text, screenText: m.screenText, stable: true }));
     if (!entries.length) fail('schema');
     const branch = await fingerprint(messages, source, controller.signal); active(controller.signal);
-    return { conversation, branch, source, entries, messageIds: visible.map(m => m.id), messages: visible.map(m => ({ id: m.id, role: m.role as 'user' | 'assistant' })), pages, exhausted: true, screenVerified: false, revisionVerified: hasRevision };
+    const turnWeights: number[] = [];
+    for (const item of visible) {
+      if (item.role === 'user') turnWeights.push(7 + item.lines);
+      else if (turnWeights.length) turnWeights[turnWeights.length - 1] += item.lines;
+    }
+    return { conversation, branch, source, entries, turnWeights, messageIds: visible.map(m => m.id), messages: visible.map(m => ({ id: m.id, role: m.role as 'user' | 'assistant' })), pages, exhausted: true, screenVerified: false, revisionVerified: hasRevision };
   } catch (error) {
     if (controller.signal.aborted) active(controller.signal);
     throw error instanceof HistoryError ? error : new HistoryError('schema');

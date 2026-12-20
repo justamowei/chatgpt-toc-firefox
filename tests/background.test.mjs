@@ -260,24 +260,3 @@ test('leave a strip for collection and restore only untouched work windows', asy
     if (resized || state==='normal') assert.equal(home.width,resized?1400:1920);
   }
 });
-
-test('turn request checks live conversation, top frame and fixed arguments', async () => {
-  const {mock,send,page,setTab}=await setup();
-  const message={kind:'navigation:turn',context:page.url,messageId:'m-1',ticket:crypto.randomUUID()};
-  let calls=0;
-  mock.scripting.executeScript=async opts=>{
-    calls++;
-    assert.equal(opts.world,'MAIN');
-    assert.deepEqual(opts.target,{tabId:1,frameIds:[0]});
-    assert.deepEqual(opts.args,[message.context,message.messageId,message.ticket]);
-    return [{result:'key'}];
-  };
-  assert.equal(send({...message,tabId:2}),undefined);
-  assert.equal(send({...message,messageId:'x y'}),undefined);
-  assert.equal(send(message,{...page,frameId:2}),undefined);
-  setTab({...page.tab,url:page.url+'b'});
-  assert.equal(await send(message),'tab-mismatch');
-  setTab({...page.tab,url:page.url});
-  assert.equal(await send(message,{...page,url:page.url+'b'}),'key');
-  assert.equal(calls,1);
-});
