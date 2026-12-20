@@ -133,13 +133,13 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
       const tabId = sender.tab!.id;
       return browser.tabs.get(tabId).then(async tab => {
         // The sender URL can predate a same-document conversation change.
-        if (tab.incognito || !tab.url || conversationContext(tab.url) !== message.context) return 'unavailable';
+        if (tab.incognito || !tab.url || conversationContext(tab.url) !== message.context) return 'tab-mismatch';
         const results = await browser.scripting.executeScript({
           target: { tabId, frameIds: [0] }, world: 'MAIN',
           func: jumpInPage, args: [message.context, message.messageId, message.ticket],
         });
         const value = results[0]?.result;
-        return typeof value === 'string' && ['key','message','missing','ambiguous','unavailable','failed'].includes(value)
+        return typeof value === 'string' && ['key','message','missing','ambiguous','no-fiber','no-current-root','no-conversation','no-entries','no-controller','scan-limit','failed'].includes(value)
           ? value : 'failed';
       }).catch(() => 'failed');
     }

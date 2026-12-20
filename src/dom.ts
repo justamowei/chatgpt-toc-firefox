@@ -403,7 +403,7 @@ export class DomAdapter implements NavigationAdapter {
       ]);
       if (!live()) return false;
       if (status !== 'key' && status !== 'message') {
-        this.nativeJump = status || 'unavailable';
+        this.nativeJump = status || 'no-response';
         return false;
       }
       const start = performance.now();
@@ -930,10 +930,10 @@ export class DomAdapter implements NavigationAdapter {
     // Retry a missing server ID only after the page gains scroll space.
     const extent = targetId && this.nativeJump !== 'off' ? this.scroller(this.nodes.values().next().value).scrollHeight : 0;
     if (targetId && (this.nativeJump === 'ready' ||
-        (this.nativeJump === 'missing' && this.nativeAttempts < 4 && extent > this.nativeExtent + 400))) {
+        (['missing','no-controller','no-entries','no-conversation','no-fiber','no-current-root'].includes(this.nativeJump) && this.nativeAttempts < 4 && extent > this.nativeExtent + 400))) {
       this.nativeExtent = extent; this.nativeAttempts++;
       const messageId = this.store.historyMessageId(targetId);
-      this.nativeJump = 'unavailable';
+      this.nativeJump = 'no-message-id';
       if (messageId && await this.tryTurn(targetId, messageId, signal)) return true;
       if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
     }

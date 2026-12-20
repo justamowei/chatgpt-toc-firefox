@@ -110,6 +110,42 @@ try {
     });
   `);
   await driver.sleep(350);
+  // Cold jump before any scroll measurements. The controller lives on a
+  // sibling of the visible rows, reachable only from the committed root.
+  const coldStamp=await js("return performance.timeOrigin");
+  await js(`
+    const script=document.createElement('script');
+    script.textContent=${JSON.stringify(`
+      (() => {
+        const main=document.querySelector('main');
+        const old={}, committed={};
+        old.alternate=committed; old.stateNode={current:committed};
+        const row={return:committed};
+        const list={return:committed,memoizedProps:{
+          conversationId:'${id}',
+          entries:[{turnKey:'cold',turn:{messageIds:['u117']}}],
+          turnListApi:{scrollToKey(key){
+            if(key==='cold') main.scrollTop=4000;
+          }}
+        }};
+        committed.child=row;row.sibling=list;
+        main.__reactFiber$cold={return:old};
+        main.querySelector('section').__reactFiber$cold={return:old};
+        document.addEventListener('detach-cold',()=>delete main.__reactFiber$cold);
+      })()
+    `)};
+    document.body.append(script);
+  `);
+  await click('[data-entry-id="turn-key:user:u117"].entry');
+  await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located'"),10000);
+  const cold=(await info()).navigation;
+  console.log('cold sibling',cold.nativeJump,cold.load.steps);
+  assert.equal(cold.nativeJump,'key-mounted');
+  assert.equal(cold.load.steps,0);
+  assert.equal(await js("return performance.timeOrigin"),coldStamp);
+  assert.equal(await js("return document.querySelector('[data-chatgpt-toc-highlight]')?.textContent"),'Prompt 117');
+  await js("document.dispatchEvent(new Event('detach-cold'));document.querySelector('main').scrollTop=15000");
+  await driver.sleep(350);
   for (const target of [4,121,35]) {
     if (target===35) {
       await js("const root=document.querySelector('main'); root.scrollTop+=250; root.querySelectorAll('section').forEach(s=>s.style.height='40px')");
@@ -156,7 +192,7 @@ try {
     document.addEventListener('fixture-attach', attach);
   `)));
   for(const [mode,target,expected] of [['key',85,'key-mounted'],['message',12,'message-mounted'],
-    ['missing',96,'missing'],['wrong',44,'unavailable'],['ambiguous',65,'ambiguous'],['noop',21,'key-no-mount']]){
+    ['missing',96,'missing'],['wrong',44,'no-conversation'],['ambiguous',65,'ambiguous'],['noop',21,'key-no-mount']]){
     await js("document.body.dataset.mode='"+mode+"';delete document.body.dataset.nativeTarget; document.dispatchEvent(new Event('fixture-attach'))");
     await click('[data-entry-id="turn-key:user:u'+target+'"].entry');
     await driver.wait(()=>ui("return document.querySelector('#chatgpt-toc-root').dataset.navigation==='located' && document.querySelector('[data-chatgpt-toc-highlight]')?.textContent==='Prompt "+target+"'"),8000);

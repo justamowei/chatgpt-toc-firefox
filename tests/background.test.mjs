@@ -276,7 +276,7 @@ test('turn request checks live conversation, top frame and fixed arguments', asy
   assert.equal(send({...message,messageId:'x y'}),undefined);
   assert.equal(send(message,{...page,frameId:2}),undefined);
   setTab({...page.tab,url:page.url+'b'});
-  assert.equal(await send(message),'unavailable');
+  assert.equal(await send(message),'tab-mismatch');
   setTab({...page.tab,url:page.url});
   assert.equal(await send(message,{...page,url:page.url+'b'}),'key');
   assert.equal(calls,1);
