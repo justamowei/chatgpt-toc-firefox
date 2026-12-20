@@ -29,7 +29,7 @@ export const HISTORY_LIMITS: Readonly<HistoryLimits> = Object.freeze({
 export interface HistoryDependencies { fetch?: typeof fetch; limits?: Partial<HistoryLimits>; origin?: string; }
 export type HistoryErrorCode = 'unsupported-url' | 'aborted' | 'timeout' | 'access-denied' | 'http' | 'rate-limit' | 'schema' | 'limit' | 'changed';
 export class HistoryError extends Error {
-  constructor(public readonly code: HistoryErrorCode) { super(`History ${code}`); this.name = 'HistoryError'; }
+  constructor(public readonly code: HistoryErrorCode, public readonly detail?: 'page-bytes' | 'total-bytes') { super(`History ${code}`); this.name = 'HistoryError'; }
 }
 type JsonRecord = Record<string, unknown>;
 interface ApiMessage { id: string; role: string; visible: boolean; text: string; screenText: string; signature: string; parent?: string | null; }
@@ -204,7 +204,7 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
   async function read(response: Response, own: AbortSignal, maximum: number): Promise<unknown> {
     if (!/^application\/(?:json|[\w.+-]+\+json)(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) fail('schema');
     const length = response.headers.get('content-length');
-    if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximum)) fail('limit');
+    if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximum)) throw new HistoryError('limit', 'page-bytes');
     if (!response.body) fail('schema');
     const reader = response.body.getReader(); const chunks: Uint8Array[] = []; let size = 0;
     try {
@@ -213,7 +213,8 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
         active(own);
         if (result.done) break;
         size += result.value.byteLength; consumed += result.value.byteLength;
-        if (size > maximum || consumed > limits.totalBytes) fail('limit');
+        if (size > maximum) throw new HistoryError('limit', 'page-bytes');
+        if (consumed > limits.totalBytes) throw new HistoryError('limit', 'total-bytes');
         chunks.push(result.value);
       }
       const data = new Uint8Array(size); let offset = 0;
@@ -264,7 +265,7 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
     const session = record(await request('/api/auth/session', undefined, false, true));
     const token = session.accessToken ?? session.access_token;
     if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/=-]{1,8192}$/.test(token) || (session.accessToken && session.access_token && session.accessToken !== session.access_token)) fail('access-denied');
-    const base = `/backend-api/conversations/${conversation}?include_has_versions=true&num_turns=100`;
+    const base = `/backend-api/conversations/${conversation}?include_has_versions=true&num_turns=25`;
     const first = await request(base, token, true);
     let source: HistorySnapshot['source'], messages: ApiMessage[], pages: number, hasRevision: boolean;
     if (first === null) {

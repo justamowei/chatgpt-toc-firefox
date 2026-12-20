@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { mkdir } from 'node:fs/promises';
 await mkdir('artifacts/history', { recursive: true });
-for (const fixture of [false, true]) await build({ entryPoints: ['src/history.ts'], outfile: `artifacts/history/history${fixture ? '-fixture' : ''}.mjs`, bundle: true, platform: 'node', format: 'esm', define: { __FIXTURE__: String(fixture) } });
+for (const fixture of [false, true]) await build({ entryPoints: ['src/history.ts'], outfile: `artifacts/history/history${fixture ? '-fixture' : ''}.mjs`, bundle: true, platform: 'node', format: 'esm', define: { __REVISION__: JSON.stringify('test'), __FIXTURE__: String(fixture) } });
 const { loadHistory, HistoryError } = await import('../artifacts/history/history.mjs');
 const { loadHistory: fixtureLoad } = await import('../artifacts/history/history-fixture.mjs');
 const uuid = '01234567-89ab-cdef-0123-456789abcdef', other = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';

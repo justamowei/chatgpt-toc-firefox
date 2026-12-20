@@ -1,3 +1,4 @@
+import { HistoryError, loadHistory } from './history';
 import { PageObservation } from './observation';
 import { DEFAULT_SETTINGS, IndexStore, Navigator, normalize, validSettings, type NavState, type Position } from './core';
 import { DomAdapter, type Direction } from './dom';
@@ -63,6 +64,14 @@ function start(): Instance {
   scope.id = 'toc-scope'; list.id = 'toc-list'; status.id = 'toc-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
   const footer = make('footer');
   const earlier = button('收集整段對話', () => { void navigate(null); }); earlier.id = 'toc-earlier';
+  let historyTask: AbortController | null = null;
+  let historyReport = { state: 'idle', pages: 0, count: 0 };
+  const complete = make('button', '', '背景讀取（實驗）');
+  complete.type = 'button'; complete.id = 'toc-complete';
+  complete.title = '使用目前登入狀態唯讀取得這段對話，提問會依目錄設定保存在本機。無須捲動。';
+  complete.addEventListener('click', event => {
+    if (event.isTrusted) void readHistory();
+  }, { signal: events.signal });
   let separateBusy = false;
   const separate = make('button', '', '分窗收集（暫調視窗）');
   separate.type = 'button'; separate.id = 'toc-separate';
@@ -102,11 +111,11 @@ function start(): Instance {
     const counts: Record<string, number> = {};
     for (const [label, selector] of Object.entries({ main: 'main', legacyRole: '[data-message-author-role]', turnShell: '[data-testid^="conversation-turn-"][data-turn]', turnKey: '[data-turn-key]', userBubble: '[data-user-message-bubble]', conversationRole: '[data-conversation-role]', agentStart: '[data-chatgpt-agent-turn-start]' })) counts[label] = document.querySelectorAll(selector).length;
     diagnosis.textContent = JSON.stringify({ version: browser.runtime.getManifest().version, revision: BUILD_REVISION, collected: store.entries.length,
-      observed: store.retainedCount, mounted: store.mounted.size, quarantined: store.quarantine.reduce((n, g) => n + g.entries.length, 0),
+      history: historyReport, observed: store.retainedCount, mounted: store.mounted.size, quarantined: store.quarantine.reduce((n, g) => n + g.entries.length, 0),
       limitReason: store.limitReason, quarantineReasons: [...new Set(store.quarantine.map(group => group.reason))],
       navigation: { ...adapter.diagnostic(), stopReason: navigator.lastStopReason, mode: 'in-page' }, observation: observation.export(), ...counts }, null, 2); diagnosis.hidden = false; copyDiagnosis.hidden = false;
   }); diagnose.id = 'toc-diagnose';
-  footer.append(earlier, separate, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
+  footer.append(complete, earlier, separate, back, stop, copyDirectory, clearPage, settings, disable, diagnose, observePage);
   const hint = make('div', 'hint', 'Shift＋O 開啟 · Esc 收合');
   panel.append(header, searchWrap, scope, list, status, footer, diagnosis, copyDiagnosis, hint); shell.append(panel, rail); shadow.append(shell); document.documentElement.append(host);
   const adapter = new DomAdapter(store, refresh, (kind, id) => observation.note(kind, id), showMotion);
@@ -120,7 +129,7 @@ function start(): Instance {
     markers.removeAttribute('data-waiting');
     if (state === 'loading' && collecting) markers.dataset.direction = 'older';
     else delete markers.dataset.direction;
-    stop.hidden = state !== 'loading'; earlier.disabled = separate.disabled = separateBusy || state === 'loading';
+    stop.hidden = state !== 'loading'; complete.disabled = earlier.disabled = separate.disabled = separateBusy || state === 'loading';
     stop.textContent = '停止';
   }
   const directionLabel = { older: { arrow: '↑', word: '往上' }, newer: { arrow: '↓', word: '往下' } };
@@ -160,6 +169,11 @@ function start(): Instance {
   };
   browser.runtime.onMessage.addListener(runtimeListener);
   function cancel(): void {
+    if (historyTask) {
+      historyTask.abort(); historyTask = null;
+      historyReport.state = 'cancelled';
+      showNavigation('cancelled', '已停止背景讀取。');
+    }
     targetWitness = null; navigationToken++; navigationPending = false; operation?.abort(); operation = null;
     navigator.cancel();
   }
@@ -216,7 +230,7 @@ function start(): Instance {
     // Keep indexing while hidden. Rebuild the directory once on return instead
     // of restarting a frame-batched list on every background mount.
     if (!alive || (document.hidden && navigationPending)) return;
-    scope.textContent = `本頁已看過 ${store.entries.length} 則 · 目前掛載 ${store.mounted.size} 則。歷史尚未完整；${store.branchConfidence === 'unverified' ? '當前分支未完整核對；' : ''}搜尋涵蓋已觀察資料。` +
+    scope.textContent = `目錄已收錄 ${store.entries.length} 則 · 目前掛載 ${store.mounted.size} 則。畫面歷史尚未完整核對；${store.branchConfidence === 'unverified' ? '當前分支未完整核對；' : ''}搜尋涵蓋已收錄資料。` +
       (store.recoveredIds.size ? '已沿用保存的目錄排序。' : '') +
       (store.quarantine.length ? `另有 ${store.retainedCount - store.entries.length} 筆曾看過資料已隔離，僅供搜尋。` : '') +
       (store.limitReason ? `已達${store.limitReason === 'entries' ? '5000 筆記錄' : '500 萬字元'}保留上限，已停止新增；現有資料仍可搜尋。` : '') +
@@ -315,7 +329,7 @@ function start(): Instance {
       status.textContent = '這則提問的內容已變更，請重新點選。';
     }
     adapter.remember();
-    if (reset) { cancel(); locatedPrompt = null; adapter.clearHighlight(); adapter.clearReturnWitness(); returnPosition = null; returnEpoch = -1;
+    if (reset) { cancel(); historyReport = { state: 'idle', pages: 0, count: 0 }; locatedPrompt = null; adapter.clearHighlight(); adapter.clearReturnWitness(); returnPosition = null; returnEpoch = -1;
       status.textContent = snapshot.submittedEdit ? '已更新編輯後的對話目錄。' : store.quarantine.length ? '已重建當前對話目錄；未核對的舊版本仍可搜尋。' : '已切換對話，開始收集本頁提問。'; }
     if (restoredContext !== snapshot.context) {
       restoredContext = snapshot.context; const token = ++restoreToken, context = snapshot.context;
@@ -354,12 +368,58 @@ function start(): Instance {
     if (store.context === location.origin + location.pathname && adapter.readRemoved(records).length) collect(undefined, records);
     if (refreshTimer === undefined) refreshTimer = setTimeout(() => { refreshTimer = undefined; collect(); render(); }, 120);
   }
+  async function readHistory(): Promise<void> {
+    if (!alive || clearing || separateBusy || navigationPending || historyTask || navigator.state === 'loading') return;
+    const context = location.origin + location.pathname;
+    if (pendingRestore) await pendingRestore;
+    if (!alive || clearing || separateBusy || navigationPending || historyTask || context !== store.context ||
+        context !== location.origin + location.pathname) return;
+    const task = historyTask = new AbortController(), epoch = store.epoch;
+    const current = () => alive && historyTask === task && epoch === store.epoch &&
+      context === store.context && context === location.origin + location.pathname;
+    historyReport = { state: 'loading', pages: 0, count: 0 };
+    collecting = false;
+    showNavigation('loading', '正在背景讀取目前對話…', '背景讀取');
+    try {
+      const result = await loadHistory(context, task.signal, pages => {
+        if (!current()) { task.abort(); return; }
+        historyReport.pages = pages;
+        showProgress('已讀取 ' + pages + ' 頁，正在核對對話…', '背景讀取');
+      }, { origin: location.origin, limits: { pageBytes: 8 * 1024 * 1024, totalBytes: 48 * 1024 * 1024,
+        totalMs: 120000, pageMs: 15000, maxPages: 200, maxDepth: 64 } });
+      if (!current()) return;
+      refresh();
+      if (!current()) return;
+      const outcome = store.importHistory(result.entries);
+      if (outcome !== 'ok') throw new HistoryError(outcome === 'capacity' ? 'limit' : 'changed');
+      historyReport = { state: 'loaded', pages: result.pages, count: result.entries.length };
+      persistence.schedule();
+      showNavigation('idle', '已讀取伺服器分支 ' + result.entries.length + ' 則提問，共 ' + result.pages + ' 頁。');
+    } catch (error) {
+      if (!current()) return;
+      const reason = error instanceof HistoryError ? error.detail ?? error.code : 'unexpected';
+      historyReport.state = reason;
+      const label: Record<string, string> = {
+        'unsupported-url': '請先開啟已儲存的對話', 'access-denied': '無法存取，請確認登入狀態',
+        'rate-limit': '網站限制請求頻率', changed: '對話分支或訊息識別不符',
+        schema: '網站資料格式不符', limit: '超過資料限制', 'page-bytes': '單頁資料過大',
+        'total-bytes': '累計資料過大', timeout: '讀取逾時',
+      };
+      showNavigation('idle', (label[reason] ?? '背景讀取失敗') + '。保留原目錄，可改用捲動收集。');
+    } finally {
+      if (historyTask === task) {
+        historyTask = null;
+        if (historyReport.state === 'loading') { historyReport.state = 'cancelled'; showNavigation('cancelled'); }
+        render();
+      }
+    }
+  }
   async function collectInWindow(): Promise<void> {
     if (!alive || clearing || separateBusy || navigationPending || navigator.state === 'loading') return;
     const request = ++navigationRequest, token = navigationToken;
     const context = location.origin + location.pathname;
     separateBusy = true;
-    earlier.disabled = separate.disabled = true;
+    complete.disabled = earlier.disabled = separate.disabled = true;
     status.textContent = '正在將本分頁移到獨立視窗…';
     let address: import('./core').WindowReturn | null = null;
     try {
@@ -380,7 +440,7 @@ function start(): Instance {
         if (!returned && alive && !navigationPending) status.textContent += ' 未自動移回，請手動拖回分頁。';
       }
       separateBusy = false;
-      earlier.disabled = separate.disabled = navigationPending;
+      complete.disabled = earlier.disabled = separate.disabled = navigationPending;
     }
   }
   async function navigate(id: string | null): Promise<void> {
@@ -448,6 +508,7 @@ function start(): Instance {
       await persistence.clearPage(context);
       if (!alive || store.context !== context || context !== location.origin + location.pathname) return;
       query = ''; input.value = '';
+      historyReport = { state: 'idle', pages: 0, count: 0 };
       store.reset(context, branch);
       adapter.resetPage();
       refresh();

@@ -310,6 +310,37 @@ export class IndexStore {
     this.segments = []; this.ordered = true; this.quarantine = []; this.recoveredIds.clear(); this.seekableIds.clear(); this.retiredIds.clear();
     this.count = 0; this.characters = 0; this.limitReason = null; this.cacheRevision++;
   }
+  // Commit only a complete, compatible server path. Never count offscreen
+  // history as mounted or discard local rows when a request is stale.
+  importHistory(rows: readonly { id: string; screenText: string }[]): 'ok' | 'conflict' | 'capacity' {
+    const known = new Map(this.entries.filter(e => e.stable).map(e => [e.id, e]));
+    const paths = ['', 'turn-key:user:', 'turn:user:', 'message:user:'];
+    const prefix = paths.find(p => !known.size || rows.some(row => known.has(p + row.id)));
+    if (prefix === undefined || !rows.length) return 'conflict';
+    const entries = rows.map(row => {
+      const id = prefix + row.id;
+      return { id, text: row.screenText, stable: true };
+    });
+    const ids = new Set(entries.map(e => e.id));
+    if (ids.size !== entries.length || [...known.keys()].some(id => !ids.has(id))) return 'conflict';
+    for (const item of entries) {
+      const previous = known.get(item.id);
+      if (this.isRetired(item.id) || isSpeakerLabel(item.text)) return 'conflict';
+      if (previous) {
+        if (previous.text.replace(/\s+/g, ' ').trim() !== item.text.replace(/\s+/g, ' ').trim()) return 'conflict';
+        Object.assign(item, previous);
+      }
+    }
+    const draft = Object.assign(new IndexStore(), structuredClone(this));
+    const snapshot = { context: this.context, branch: this.branch };
+    draft.merge({ ...snapshot, entries, observedHeadId: entries[0].id, observedTailId: entries.at(-1)!.id });
+    draft.merge({ ...snapshot, entries: this.entries.filter(e => this.mounted.has(e.id)) });
+    if (draft.limitReason) return 'capacity';
+    const stable = draft.entries.filter(e => e.stable);
+    if (stable.length !== entries.length || stable.some((e, i) => e.id !== entries[i].id)) return 'conflict';
+    Object.assign(this, draft);
+    return 'ok';
+  }
   private applyEdit(edit: Snapshot['submittedEdit'], items: Map<string, Entry>): boolean {
     if (!edit || edit.epoch !== this.epoch || !items.get(edit.replacement)?.stable ||
       !this.seekableIds.has(edit.previous)) return false;

@@ -395,3 +395,32 @@ test('a 20-minute collection override survives the prior 10-minute cutoff', asyn
 test('unconfirmed seeking can reverse once after stalls, with the same deadline and no infinite retry',async()=>{
  for(const found of [true,false]){let reversed=false,loads=[],mounted=false;const nav=new Navigator({mounted:()=>mounted,locate:()=>mounted,direction:()=>reversed?'newer':'older',reverseUnconfirmed:()=>{if(reversed)return false;reversed=true;return true;},load:async d=>{loads.push(d);if(reversed&&found)mounted=true;return false;}},()=>{},{totalMs:200,batches:12,batchMs:100,noProgress:3});assert.equal(await nav.run('target'),found?'located':'not-found');assert.deepEqual(loads,found?['older','older','older','newer']:['older','older','older','newer','newer','newer']);}
 });
+
+test('server history builds a searchable index even with zero mounts', () => {
+  const store = new IndexStore();
+  store.merge(snap([]));
+  const rows = Array.from({length:129}, (_,i)=>({id:'u'+i,screenText:'Prompt '+i}));
+  assert.equal(store.importHistory(rows),'ok');
+  assert.equal(store.mounted.size,0);
+  assert.deepEqual(ids(store),rows.map(row=>row.id));
+  assert.equal(store.search('Prompt 128').length,1);
+  store.merge(snap([entry('u128','Prompt 128')]));
+  assert.equal(store.mounted.size,1);
+  assert.equal(store.canSeek('u0'),true);
+  assert.equal(store.entries.length,129);
+});
+
+test('branch mismatches, label rows and capacity failures preserve existing directory', () => {
+  const store = new IndexStore({ entries: 2 });
+  store.merge(snap([entry('b')]));
+  const before = structuredClone(store);
+  const row = id=>({id,screenText:id});
+  assert.equal(store.importHistory([row('a')]),'conflict');
+  assert.equal(store.importHistory([{id:'b',screenText:'edited'}]),'conflict');
+  assert.equal(store.importHistory([row('你說：'),row('b')]),'conflict');
+  assert.equal(store.importHistory(['a','b','c'].map(row)),'capacity');
+  assert.deepEqual(structuredClone(store),before);
+  assert.equal(store.importHistory(['a','b'].map(row)),'ok');
+  assert.deepEqual([...store.mounted],['b']);
+  assert.deepEqual(ids(store),['a','b']);
+});
