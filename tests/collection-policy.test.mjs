@@ -29,6 +29,16 @@ const sample = (now, override = {}) => ({ now, physical: true, loading: false, r
   signature: 'user-first|answer-first', geometry: [40000, 650, 800, 0, 0, 650, 0, 100], ...override });
 const limits = { totalMs: 200, collectionTotalMs: 300, batches: 40, collectionBatches: 40, batchMs: 50, noProgress: 3 };
 
+test('a hidden edge cannot consume the one-minute visible wait', () => {
+  const policy = new CollectionBoundaryWitness();
+  policy.observe(sample(0));
+  for (const ms of [500, 60043, 72000]) {
+    assert.equal(policy.observe(sample(ms, { hidden: true })).stableMs, 0);
+  }
+  assert.equal(policy.observe(sample(73000)).stableMs, 0);
+  assert.equal(policy.observe(sample(133000)).stableMs, 60000);
+});
+
 test('a quiet physical edge records elapsed time through slow prepends', () => {
   const policy = new CollectionBoundaryWitness();
   policy.observe(sample(0));

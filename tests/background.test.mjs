@@ -201,7 +201,7 @@ test('separate collection moves only the caller and respects manual moves and ot
     update:async id=>{calls.push(id);},
   };
   mock.tabs.move=async (id,args)=>calls.push([id,args]);
-  const start={kind:'collection:separate',context:page.url};
+  const start={kind:'collection:separate',context:page.url,offset:200};
   const back={kind:'collection:return',origin:10,separate:11,index:1};
   assert.equal(send(start,options),undefined);
   assert.equal(send({...back,tabId:2}),undefined);
@@ -228,4 +228,35 @@ test('separate collection moves only the caller and respects manual moves and ot
   home.incognito=false;
   assert.equal(await send(back),true);
   assert.deepEqual(calls.slice(2),[[1,{windowId:10,index:1}]]);
+  assert.equal(send({...start,offset:201}),undefined);
+  assert.equal(send({...back,layout:[1]}),undefined);
+});
+
+test('leave a strip for collection and restore only untouched work windows', async () => {
+  for (const state of ['normal','maximized']) for (const resized of [false,true]) {
+    const {mock,send,page,setTab}=await setup();
+    const tab={...page.tab,url:page.url,windowId:10,index:1};
+    setTab(tab);
+    let home={id:10,type:'normal',state,left:0,top:0,width:1920,height:1080,focused:true,tabs:[{id:2},tab]};
+    mock.windows={
+      get:async id=>id===10?home:{id:11,tabs:[tab]},
+      create:async args=>{
+        assert.equal(args.width,1920);
+        setTab({...tab,windowId:11});
+        return {id:11};
+      },
+      update:async (id,change)=>{
+        assert.equal(id,10);
+        return home={...home,...change};
+      },
+    };
+    mock.tabs.move=async()=>{};
+    const address=await send({kind:'collection:separate',context:page.url,offset:0});
+    assert.equal(home.width,1720);
+    assert.equal(home.state,'normal');
+    if (resized) home.width=1400;
+    assert.equal(await send({kind:'collection:return',...address}),true);
+    assert.equal(home.state,resized?'normal':state);
+    if (resized || state==='normal') assert.equal(home.width,resized?1400:1920);
+  }
 });

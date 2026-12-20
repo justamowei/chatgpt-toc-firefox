@@ -39,6 +39,11 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
           }
           return;
         }
+        if (window.awaitReveal && !document.hidden && first === 0 && root.scrollTop <= 2) {
+          window.awaitReveal = false;
+          render(-1);
+          return;
+        }
         if (first > 0 && Math.abs(root.scrollTop - first*1000) <= 2) {
           times.push([Math.round(performance.now()-started), document.hidden, event.isTrusted]);
           render(first - 1);
@@ -55,7 +60,7 @@ const { driver, url, optionsUrl, close } = await fixtureSession('artifacts/firef
           }, { once: true });
         };
         if (hidden) document.addEventListener('visibilitychange', () => {
-          begin();
+          window.awaitReveal = true; begin();
           captureOnReturn();
         }, { once: true });
         else {
@@ -86,7 +91,7 @@ try {
     await js("window.run(arguments[0], '#toc-earlier')", hidden);
     if (hidden) {
       await driver.switchTo().window(other);
-      await driver.sleep(5500);
+      await driver.sleep(process.env.TOC_FULL_WAIT ? 68000 : 5500);
       await driver.switchTo().window(chat);
     } else await driver.wait(() => js('return window.summary().top === 0'), 6000);
     const result = await js('return window.summary()');
@@ -96,6 +101,11 @@ try {
     assert.equal(result.times.length, count - 2);
     assert.ok(result.times.every(([, inBackground, trusted]) => inBackground === hidden && (hidden || trusted)));
     await driver.wait(() => panel("return shadow.querySelectorAll('#toc-list [data-entry-id]').length === " + count), 2000);
+    if (hidden) {
+      await driver.wait(() => js("return !window.awaitReveal"), 3500);
+      await driver.wait(() => panel("return !!shadow.querySelector('[data-entry-id=user--1]')"), 2000);
+      assert.equal(await js("return document.querySelector('main').scrollTop"), 0);
+    }
     await panel("shadow.querySelector('#toc-stop').click()");
   }
   await js('window.resetTail(true)');

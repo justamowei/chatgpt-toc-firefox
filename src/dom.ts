@@ -76,7 +76,7 @@ export class DomAdapter implements NavigationAdapter {
   private rankProbe: RankProbe | 'done' | null = null;
   private adjacent = new Map<string, string>();
   private answerPrompts = new Map<string, string>();
-  private collection: { waitMs: number; boundary: CollectionBoundaryWitness; lastRenderActivity: number; anchor?: { root: HTMLElement; signature: string } } | null = null;
+  private collection: { waitMs: number; hiddenEdge?: { root: HTMLElement; signature: string }; boundary: CollectionBoundaryWitness; lastRenderActivity: number; anchor?: { root: HTMLElement; signature: string } } | null = null;
   private lastAttempt: Attempt | null = null;
   private retriedEviction = false;
   private timings: { hidden: boolean; method: string; ms: number; outcome: string }[] = [];
@@ -385,8 +385,13 @@ export class DomAdapter implements NavigationAdapter {
     this.lastAttempt = null; this.lastLoadReport = { phase: waitMs !== undefined ? 'head' : 'scan', added: 0, steps: 0 };
     this.collection = waitMs !== undefined ? { waitMs, boundary: new CollectionBoundaryWitness(), lastRenderActivity: -Infinity } : null;
   }
+  visibilityChanged(): void {
+    if (!this.collection) return;
+    this.collection.boundary.reset();
+    if (this.lastAttempt?.boundary) this.lastAttempt.boundary.stableMs = 0;
+  }
   get headQuietMs(): number {
-    return this.collection && this.lastAttempt?.boundary?.physical
+    return this.collection && this.lastAttempt?.boundary?.physical && !document.hidden
       ? this.lastAttempt.boundary.stableMs : 0;
   }
   get collectionWaitExpired(): boolean { return this.collection !== null && this.headQuietMs >= this.collection.waitMs; }
@@ -934,11 +939,29 @@ export class DomAdapter implements NavigationAdapter {
           const physical = !!rect && (direction === 'older'
             ? currentRoot.scrollTop <= 2 && rect.top >= viewport.top - 2 && rect.top < viewport.bottom
             : currentRoot.scrollTop + currentRoot.clientHeight >= currentRoot.scrollHeight - 2 && rect.bottom <= viewport.bottom + 2 && rect.bottom > viewport.top);
-          const boundaryStatus = collection?.boundary.observe({ now, physical, loading,
+          const boundaryStatus = collection?.boundary.observe({ now, physical, loading, hidden: document.hidden,
             rendering: now - collection.lastRenderActivity < 320, root: currentRoot, node: boundary?.node ?? null, signature: currentSignature,
             geometry: [currentRoot.scrollHeight, currentRoot.clientHeight, currentRoot.clientWidth, currentRoot.scrollTop,
               viewport.top, viewport.bottom, rect?.top ?? NaN, rect?.bottom ?? NaN] });
           if (boundaryStatus) attempt.boundary = { ...boundaryStatus, stableMs: Math.round(boundaryStatus.stableMs) };
+          // A hidden page may have ignored the top crossing. Re-enter once
+          // on reveal, only if the same loaded edge is still at the top.
+          if (collection && physical && document.hidden) {
+            collection.hiddenEdge = { root: currentRoot, signature: currentSignature };
+          } else if (collection?.hiddenEdge) {
+            const edge = collection.hiddenEdge;
+            if (!physical || edge.root !== currentRoot || edge.signature !== currentSignature) {
+              collection.hiddenEdge = undefined;
+            } else if (!loading && !boundaryStatus?.rendering && currentRoot.scrollHeight > currentRoot.clientHeight + 2) {
+              collection.hiddenEdge = undefined;
+              collection.boundary.reset();
+              collection.anchor = undefined;
+              this.observe?.('plugin-reenter-head');
+              this.scrollConversation(currentRoot, Math.min(96, currentRoot.clientHeight / 4));
+              schedulePoll(80);
+              return;
+            }
+          }
           if (resume) {
             if (!loading && current.some(row => row.ids.includes(resume.id)) && this.canLocate(resume.id)) {
               this.lastLoadReport.added += added;

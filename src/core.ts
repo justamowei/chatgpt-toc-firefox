@@ -703,16 +703,24 @@ async function boundedLoad<T>(load: () => Promise<T>, controller: AbortControlle
   } finally { clearTimeout(timer); if (aborted) signal.removeEventListener('abort', aborted); }
 }
 
+export interface WindowReturn {
+  origin: number; separate: number; index: number;
+  // Original and temporary window bounds, with the original state.
+  layout?: number[];
+}
 export type RuntimeMessage =
-  { kind: 'collection:separate'; context: string } |
-  { kind: 'collection:return'; origin: number; separate: number; index: number } |
+  { kind: 'collection:separate'; context: string; offset: number } |
+  ({ kind: 'collection:return' } & WindowReturn) |
   { kind: 'navigation:wait'; ms: number } | { kind: 'settings:get' } | { kind: 'settings:set'; expanded: boolean } | { kind: 'auto:set'; enabled: boolean } | { kind: 'collection:set'; minutes: number; waitMinutes?: number } | { kind: 'options:open' } |
   { kind: 'cache:get' | 'cache:clear-page'; context: string } | { kind: 'cache:set'; state: StoredIndex } | { kind: 'cache:clear' };
 export function validMessage(value: unknown): value is RuntimeMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>, keys = Object.keys(v);
-  if (v.kind === 'collection:separate') return exactKeys(v, ['kind', 'context']) && typeof v.context === 'string' && v.context.length <= 2048;
-  if (v.kind === 'collection:return') return exactKeys(v, ['kind', 'origin', 'separate', 'index']) &&
+  if (v.kind === 'collection:separate') return exactKeys(v, ['kind', 'context', 'offset']) &&
+    typeof v.offset === 'number' && Number.isInteger(v.offset) && Math.abs(v.offset) <= 200 && typeof v.context === 'string' && v.context.length <= 2048;
+  if (v.kind === 'collection:return') return (v.layout === undefined ? exactKeys(v, ['kind', 'origin', 'separate', 'index']) :
+    (exactKeys(v, ['kind', 'origin', 'separate', 'index', 'layout']) && Array.isArray(v.layout) && v.layout.length === 9 &&
+      v.layout.every(Number.isSafeInteger) && [0, 1].includes(v.layout[8]))) &&
     [v.origin, v.separate, v.index].every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
   if (v.kind === 'navigation:wait') return exactKeys(v, ['kind', 'ms']) && typeof v.ms === 'number' && Number.isInteger(v.ms) && v.ms >= 16 && v.ms <= 240;
   if (v.kind === 'settings:get' || v.kind === 'options:open' || v.kind === 'cache:clear') return keys.length === 1;

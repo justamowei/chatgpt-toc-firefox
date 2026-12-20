@@ -47,7 +47,7 @@ const click = async () => {
   const shadow = await host.getShadowRoot();
   await (await shadow.findElement(By.id('toc-separate'))).click();
 };
-const windows = ()=>js('return browser.windows.getAll({populate:true}).then(ws=>ws.map(w=>({id:w.id,focused:w.focused,width:w.width,tabs:w.tabs.map(t=>t.id)})))');
+const windows = ()=>js('return browser.windows.getAll({populate:true}).then(ws=>ws.map(w=>({id:w.id,focused:w.focused,width:w.width,left:w.left,tabs:w.tabs.map(t=>t.id)})))');
 async function open(suffix) {
   await driver.get(url+suffix);
   await wait(()=>panel('return !!s'));
@@ -72,6 +72,7 @@ try {
   console.log('split',split);
   assert.equal(split.length,2);
   assert.equal(split[0].width,split[1].width);
+  assert.ok(Math.abs(split[0].left-split[1].left)>=150);
   const origin=split.find(w=>w.focused);
   const target=split.find(w=>!w.focused).tabs[0];
   const restored=async()=>{
@@ -100,14 +101,22 @@ try {
   assert.ok(stats.focused<10 && stats.hidden<10);
   assert.deepEqual(await panel("return Array.from(s.querySelectorAll('#toc-list [data-entry-id]'),x=>x.dataset.entryId)"),
     Array.from({length:count},(_,i)=>'user-'+i));
+  const wide = await js('return screen.availWidth');
+  await driver.manage().window().setRect({x:0,y:0,width:wide,height:810});
   await open('-cancel');
   await click();
   await driver.sleep(1100);
+  await driver.switchTo().window(work);
+  const tiled = await windows();
+  console.log('tiled', tiled);
+  assert.equal(tiled.find(w=>w.id===origin.id).width, wide-200);
+  assert.equal(tiled.find(w=>w.id!==origin.id).width, wide);
   await switchChat();
   await panel("s.querySelector('#toc-stop').click()");
   await driver.sleep(650);
   await driver.switchTo().window(work);
   await wait(restored);
+  assert.equal((await windows())[0].width,wide);
   await switchChat();
   assert.equal(await panel('return h.dataset.navigation'),'cancelled');
   console.log('PASS: 129 ordered prompts, same document, return to original index and cancellation');

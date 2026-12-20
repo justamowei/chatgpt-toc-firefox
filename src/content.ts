@@ -64,9 +64,9 @@ function start(): Instance {
   const footer = make('footer');
   const earlier = button('收集整段對話', () => { void navigate(null); }); earlier.id = 'toc-earlier';
   let separateBusy = false;
-  const separate = make('button', '', '獨立視窗收集');
+  const separate = make('button', '', '分窗收集（暫調視窗）');
   separate.type = 'button'; separate.id = 'toc-separate';
-  separate.title = '將本分頁暫時移到獨立視窗，請保持可見。收集完成或停止後移回。';
+  separate.title = '移出本分頁，空間不足時暫時縮小原視窗。請保持收集視窗部分可見，停止後嘗試還原。';
   separate.addEventListener('click', event => {
     if (event.isTrusted) void collectInWindow();
   }, { signal: events.signal });
@@ -361,9 +361,13 @@ function start(): Instance {
     separateBusy = true;
     earlier.disabled = separate.disabled = true;
     status.textContent = '正在將本分頁移到獨立視窗…';
-    let address: { origin: number; separate: number; index: number } | null = null;
+    let address: import('./core').WindowReturn | null = null;
     try {
-      address = await browser.runtime.sendMessage({ kind: 'collection:separate', context }).catch(() => null);
+      const left = (screen as Screen & { availLeft?: number }).availLeft ?? 0;
+      const rightRoom = left + screen.availWidth - window.screenX - window.outerWidth;
+      const leftRoom = window.screenX - left;
+      const offset = rightRoom >= 200 ? 200 : leftRoom >= 200 ? -200 : 0;
+      address = await browser.runtime.sendMessage({ kind: 'collection:separate', context, offset }).catch(() => null);
       if (!alive || request !== navigationRequest || token !== navigationToken || context !== location.origin + location.pathname) return;
       if (!address) {
         status.textContent = '無法移出分頁。請確認分頁未釘選、原視窗還有其他分頁，或使用「收集整段對話」。';
@@ -487,6 +491,7 @@ function start(): Instance {
     else dispose();
   }, { signal: events.signal });
   document.addEventListener('visibilitychange', () => {
+    adapter.visibilityChanged();
     if (!document.hidden) render();
   }, { signal: events.signal });
   window.addEventListener('pageshow', () => { if (alive) refresh(); }, { signal: events.signal });
