@@ -1,6 +1,7 @@
 import { normalizeSettings, validMessage, validSettings, type Settings } from './core';
 import { HOSTS, supported } from './config';
 import { CacheBroker, conversationContext } from './persistence';
+import { readTurnLayout } from './native-navigation';
 const cache = new CacheBroker(browser.storage.local);
 const MIGRATION_KEY = 'toc-v033-settings-migrated';
 let settingsQueue: Promise<unknown> = Promise.resolve();
@@ -70,7 +71,22 @@ browser.runtime.onMessage.addListener((message: unknown, sender) => {
   if (!validMessage(message)) return undefined;
   const page = contentSender(sender), options = optionsSender(sender);
   if (!page && !options) return undefined;
-  if (page && sender.tab!.id !== undefined) {
+  if (message.kind === 'navigation:layout' && page && sender.tab!.id !== undefined) {
+    const tabId = sender.tab!.id;
+    return browser.tabs.get(tabId).then(async tab => {
+      if (tab.incognito || !supported(tab.url) || conversationContext(tab.url!) !== message.context ||
+          new URL(sender.url!).origin !== new URL(message.context).origin) return null;
+      const [result] = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] }, world: 'MAIN', func: readTurnLayout,
+        args: [message.context, message.target],
+      });
+      const hint = result?.result;
+      if (!hint || !Array.isArray(hint.first) || hint.first.length > 16 ||
+          !hint.first.every(id => typeof id === 'string' && id.length <= 200) ||
+          typeof hint.present !== 'boolean' || (hint.top !== null &&
+            (!hint.present || !Number.isFinite(hint.top) || hint.top < 0))) return null;
+      return { first: hint.first, present: hint.present, top: hint.top };
+    }).catch(() => null);
   }
   if (message.kind === 'navigation:wait' && page) return new Promise<boolean>(resolve => setTimeout(() => resolve(true), message.ms));
   if (message.kind === 'settings:get') return settings();

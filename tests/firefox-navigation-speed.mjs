@@ -28,7 +28,12 @@ try {
     const commands=[];let lastTop=m.scrollTop;
     m.addEventListener('scroll',()=>{if(Math.abs(lastTop-m.scrollTop)>2)commands.push({from:lastTop,to:m.scrollTop});lastTop=m.scrollTop;clearTimeout(pending);inner.replaceChildren();pending=setTimeout(render,delay);});
     window.speedFixture={tail(){m.scrollTop=total-m.clientHeight;clearTimeout(pending);render();},at(i){m.scrollTop=tops[i];clearTimeout(pending);render();},moveLayout(){extra=18000;layout();this.tail();},commands,resetCommands(){commands.length=0;lastTop=m.scrollTop;},delay(value){delay=value;},tops};layout();window.speedFixture.tail();`);
-  await action(); await wait(async () => (await state())?.ids.length >= 3); await action();
+  await action();
+  await wait(async () => !!(await state()));
+  // A fresh install can start with the panel collapsed. Expand before
+  // waiting for lazy list rows, as in the other navigation fixtures.
+  await evaluate("const t=document.getElementById('chatgpt-toc-root').shadowRoot.querySelector('.toggle'); if(t.getAttribute('aria-expanded')!=='true') t.click()");
+  await wait(async () => (await state())?.ids.length >= 3);
   await test('SPEED-01: collect all40 through a60000px answer and500ms empty hydration', async () => {
     const initial = (await state()).ids.length;
     await evaluate(`window.speedFixture.resetCommands()`);

@@ -118,6 +118,31 @@ test('a single collection timeout releases the old batch and retries within the 
   assert.equal(signals.length, 2);
 });
 
+test('one synchronous refresh shares its layout scan and releases it before the next render', async () => {
+  globalThis.location = { origin: 'https://chatgpt.com', pathname: '/c/test' };
+  globalThis.document = {querySelector:()=>null};
+  try {
+    const store = { context: 'https://chatgpt.com/c/test', entries:[{id:'u1', text:'question', stable:true}], isRetired:()=>false };
+    const adapter = new DomAdapter(store,()=>{});
+    const rect = () => ({top:10, width:100, height:60});
+    const root = {contains:()=>true, scrollTop:10, scrollHeight:2000, clientHeight:600, clientWidth:800, getBoundingClientRect:rect};
+    adapter.scroller = ()=>root;
+    const node = {isConnected:true, closest:()=>null, getBoundingClientRect:rect};
+    globalThis.__collectionTurns = [{node, role:'user', text:'question', stableId:'u1'}];
+    globalThis.__collectionReadCount = 0;
+    adapter.read();
+    adapter.remember();
+    assert.deepEqual([...adapter.locatableIds()],['u1']);
+    assert.equal(globalThis.__collectionReadCount,1);
+    await Promise.resolve();
+    globalThis.__collectionTurns = [];
+    assert.equal(adapter.locatableIds().size,0);
+  } finally {
+    delete globalThis.location; delete globalThis.document;
+    delete globalThis.__collectionTurns; delete globalThis.__collectionReadCount;
+  }
+});
+
 test('COLLECTION-10: batched locatable IDs match exact per-ID checks using one turn read', () => {
   const previousLocation = globalThis.location;
   globalThis.location = { origin: 'https://chatgpt.com', pathname: '/c/test' };

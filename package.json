@@ -1,7 +1,7 @@
 {
   "name": "chatgpt-toc-firefox",
-  "version": "0.3.11",
-  "tocRevision": "2026-12-20-v0311-r1",
+  "version": "0.3.12",
+  "tocRevision": "2026-12-27-v0312-r1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "lint:firefox": "web-ext lint --source-dir dist/firefox --warnings-as-errors",
     "test:history": "node --test tests/history.test.mjs tests/dom-history.test.mjs",
     "test:firefox-background-history": "node tests/firefox-background-history.mjs",
+    "test:firefox-render-navigation": "node tests/firefox-render-navigation.mjs",
     "test:core": "node --test tests/core.test.mjs",
     "test:geometry": "node --test tests/geometry.test.mjs",
     "test:interaction": "node --test tests/interaction.test.mjs",

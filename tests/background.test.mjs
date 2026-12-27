@@ -47,6 +47,28 @@ async function setup(initial = {}, granted = true) {
 }
 const state = context => { const store = new IndexStore(); store.merge({ context, branch: 'branch', entries: [{ id: 'a', text: 'local prompt', stable: true }] }); return store.exportState(); };
 
+test('renderer probes only read the live top-level conversation and reject invalid geometry', async () => {
+  const {send,page,mock,setTab,options} = await setup();
+  const request = {kind:'navigation:layout', context:page.url, target:'u12'};
+  let calls = 0;
+  mock.scripting.executeScript = async ({target,world,args}) => {
+    assert.deepEqual(target,{tabId:1,frameIds:[0]});
+    assert.equal(world,'MAIN');
+    assert.deepEqual(args,[page.url,'u12']);
+    return [{result:{first:['u7'],present:true,top:++calls===1 ? 1020 : -7}}];
+  };
+  assert.deepEqual(await send(request),{first:['u7'],present:true,top:1020});
+  assert.equal(await send(request),null);
+  for (const sender of [options, {...page,frameId:1}, {...page,tab:{id:1,incognito:true}}]) {
+    assert.equal(send(request,sender),undefined);
+  }
+  assert.equal(send({...request,target:'x'.repeat(201)}),undefined);
+  assert.equal(send({...request,tabId:4}),undefined);
+  setTab({id:1,url:'https://chatgpt.com/c/b',incognito:false});
+  assert.equal(await send(request),null);
+  assert.equal(calls,2);
+});
+
 test('navigation wake-ups only accept bounded delays from supported top-level content scripts', async () => {
   const { send, page, options } = await setup();
   const wait = { kind: 'navigation:wait', ms: 16 };

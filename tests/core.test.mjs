@@ -12,6 +12,21 @@ const snap = (entries, branch = 'branch-A', context = '/c/synthetic') => ({ entr
 const ids = store => store.entries.map(e => e.id);
 const limits = { totalMs: 100, batches: 3, batchMs: 25, noProgress: 3 };
 
+test('stable polls of the same live window reuse the index and still detect edits and new ordering', () => {
+  const store = new IndexStore();
+  const rows = Array.from({length:132},(_,i)=>entry('p'+i));
+  store.merge(snap(rows));
+  store.merge(snap(rows.slice(-2)));
+  const entries = store.entries, revision = store.cacheRevision;
+  for (let i=0; i<12; i++) store.merge(snap(rows.slice(-2).map(e=>({...e}))));
+  assert.ok(entries === store.entries, 'unchanged polling must avoid reconstructing the full order graph');
+  assert.equal(store.cacheRevision,revision);
+  store.merge(snap([entry('p130','changed'),entry('p131')]));
+  assert.equal(store.entries[130].text,'changed');
+  store.merge(snap([entry('p131'),entry('p132')]));
+  assert.equal(store.seekOffset('p132',['p131']),1);
+});
+
 test('navigation extends the batch budget only at a new closest ordered position', async () => {
   for (const [route, expected, steps] of [
     [[5, 4, 3, 2, 1, 0], 'located', 5],

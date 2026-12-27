@@ -6,6 +6,8 @@ import { supported, BUILD_REVISION } from './config';
 import { styles } from './styles';
 import { cancelsNavigation } from './interaction';
 import { conversationContext, PersistentIndex, runtimeIndexBackend } from './persistence';
+import { installLiveTest } from './live-test';
+declare const __LIVE_TITLE__: string;
 type Instance = { show(): void; dispose(): void };
 const world = globalThis as typeof globalThis & { __chatgptToc?: Instance };
 const RAIL_LIMIT = 20;
@@ -44,7 +46,7 @@ function start(): Instance {
   function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
     const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
   }
-  function button(text: string, action: () => void, className = '', persistent = true): HTMLButtonElement {
+  function button(text: string, action: (event: MouseEvent) => void, className = '', persistent = true): HTMLButtonElement {
     const node = make('button', className, text); node.type = 'button'; node.addEventListener('click', action, persistent ? { signal: events.signal } : undefined); return node;
   }
   const css = make('style'); css.textContent = styles; shadow.append(css);
@@ -203,7 +205,7 @@ function start(): Instance {
         markList.contains(shadow.activeElement) ? shadow.activeElement.dataset.entryId : undefined;
       renderedRail = visible; railButtons.clear();
       const buttons = visible.map(entry => {
-        const mark = button('', () => { void navigate(entry.id); }, 'mark', false);
+        const mark = button('', event => { void navigate(entry.id, event.isTrusted); }, 'mark', false);
         mark.dataset.entryId = entry.id; mark.title = entry.text.slice(0, 180);
         mark.setAttribute('aria-label', `定位：${mark.title}`);
         mark.setAttribute('aria-current', String(entry.id === prompt)); railButtons.set(entry.id, mark);
@@ -256,7 +258,7 @@ function start(): Instance {
       for (const entry of entries) {
         rows.push(() => {
           const row = make('li');
-          const choice = button(entry.text.slice(0, 180), () => { void navigate(entry.id); }, 'entry', false);
+          const choice = button(entry.text.slice(0, 180), event => { void navigate(entry.id, event.isTrusted); }, 'entry', false);
           choice.dataset.entryId = entry.id; choice.title = entry.text; choice.disabled = !selectable(entry.id, entry.stable);
           choice.setAttribute('aria-current', String(entry.id === currentPrompt));
           listButtons.set(entry.id, choice); row.append(choice); return row;
@@ -385,6 +387,7 @@ function start(): Instance {
       if (!current()) return;
       const outcome = store.importHistory(result.entries);
       if (outcome !== 'ok') throw new HistoryError(outcome === 'capacity' ? 'limit' : 'changed');
+      adapter.bindHistory(result);
       historyReport = { state: 'loaded', pages: result.pages, count: result.entries.length };
       persistence.schedule();
       showNavigation('idle', '已讀取伺服器分支 ' + result.entries.length + ' 則提問，共 ' + result.pages + ' 頁。');
@@ -407,8 +410,9 @@ function start(): Instance {
       }
     }
   }
-  async function navigate(id: string | null): Promise<void> {
+  async function navigate(id: string | null, trusted = false): Promise<void> {
     if (!alive || clearing) return;
+    const started = performance.now();
     observation.note(id === null ? 'collect-request' : 'navigate-request', id ?? undefined);
     refresh();
     const request = ++navigationRequest, context = store.context;
@@ -438,7 +442,7 @@ function start(): Instance {
     if (!alive || token !== navigationToken || epoch !== store.epoch) return;
     returnPosition = position; returnEpoch = epoch; render();
     delete host.dataset.restored;
-    adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined);
+    adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined, trusted, started);
     targetWitness = entry ? { id: entry.id, text: entry.text } : null;
     const result = await navigator.run(id, id === null ? collectionSettings.collectionMinutes * 60_000 : undefined, entry?.stable === false);
     if (!alive || token !== navigationToken) return;
@@ -610,6 +614,11 @@ function start(): Instance {
     browser.runtime.onMessage.removeListener(runtimeListener); port?.disconnect(); port = null; adapter.dispose(); store.reset(); host.remove();
     delete world.__chatgptToc;
   }
+  LIVE_TEST: installLiveTest(__LIVE_TITLE__, {
+    footer, status, store, adapter, navigator, signal: events.signal, cancel, readHistory, navigate,
+    history: () => historyReport,
+    busy: () => !!(clearing || pendingRestore || navigationPending || historyTask || navigator.state === 'loading'),
+  });
   panel.hidden = true; back.disabled = true; stop.hidden = true; status.textContent = labels.idle; toggle.setAttribute('aria-expanded', 'false');
   refresh();
   void browser.runtime.sendMessage({ kind: 'settings:get' }).then((value: unknown) => { if (alive && uiRevision === 0) setExpanded(validSettings(value) ? value.expanded : DEFAULT_SETTINGS.expanded, false, false); }).catch(() => {});

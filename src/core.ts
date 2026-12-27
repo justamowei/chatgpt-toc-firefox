@@ -384,6 +384,18 @@ export class IndexStore {
   merge(snapshot: Snapshot, _direction: 'older' | 'newer' | 'observe' = 'observe'): boolean {
     let reset = this.context !== snapshot.context || this.branch !== snapshot.branch;
     if (reset) this.reset(snapshot.context, snapshot.branch);
+    // A scroll/resize poll often reports the same few virtual rows. Only skip
+    // graph processing if every body, edge and boundary is already witnessed.
+    const rows = snapshot.entries;
+    if (!reset && !snapshot.submittedEdit && !snapshot.submittedAppend && !snapshot.invalidated &&
+        !snapshot.disputedUserIds?.size && !this.quarantine.length && !this.recoveredIds.size &&
+        !this.limitReason && this.completeness === 'partial' &&
+        (!snapshot.observedHeadId || this.observedHeadId === snapshot.observedHeadId) &&
+        (!snapshot.observedTailId || this.observedTailId === snapshot.observedTailId) &&
+        rows.length > 0 && rows.length <= 16 && rows.length === this.mounted.size &&
+        rows.every((row, i) => row?.stable && this.mounted.has(row.id) &&
+          (!i || this.graph.get(rows[i - 1].id)?.has(row.id)) &&
+          this.entries.some(e => e.id === row.id && e.stable && e.text === row.text && e.slot === row.slot))) return false;
     const unique = new Map<string, Entry>();
     const ambiguous = new Set<string>();
     for (const e of snapshot.entries) {
@@ -735,11 +747,15 @@ async function boundedLoad<T>(load: () => Promise<T>, controller: AbortControlle
 }
 
 export type RuntimeMessage =
+  { kind: 'navigation:layout'; context: string; target: string } |
   { kind: 'navigation:wait'; ms: number } | { kind: 'settings:get' } | { kind: 'settings:set'; expanded: boolean } | { kind: 'auto:set'; enabled: boolean } | { kind: 'collection:set'; minutes: number; waitMinutes?: number } | { kind: 'options:open' } |
   { kind: 'cache:get' | 'cache:clear-page'; context: string } | { kind: 'cache:set'; state: StoredIndex } | { kind: 'cache:clear' };
 export function validMessage(value: unknown): value is RuntimeMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>, keys = Object.keys(v);
+  if (v.kind === 'navigation:layout') return exactKeys(v, ['kind','context','target']) &&
+    typeof v.context === 'string' && v.context.length <= 2048 &&
+    typeof v.target === 'string' && v.target.length > 0 && v.target.length <= 200 && !/[\s\u0000-\u001f\u007f]/u.test(v.target);
   if (v.kind === 'navigation:wait') return exactKeys(v, ['kind', 'ms']) && typeof v.ms === 'number' && Number.isInteger(v.ms) && v.ms >= 16 && v.ms <= 240;
   if (v.kind === 'settings:get' || v.kind === 'options:open' || v.kind === 'cache:clear') return keys.length === 1;
   if (v.kind === 'cache:get' || v.kind === 'cache:clear-page') return keys.length === 2 && typeof v.context === 'string' && v.context.length <= 2048;

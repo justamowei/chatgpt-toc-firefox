@@ -15,7 +15,7 @@ const userMarker = '[data-user-message-bubble], [data-message-author-role="user"
 type Role = 'user' | 'assistant';
 export interface Turn { node: HTMLElement; role: Role; stableId: string | null; slot: string | null; text: string; }
 function identity(node: Element | null, attribute: string): string | null { return node?.getAttribute(attribute)?.trim() || null; }
-function textOf(node: HTMLElement, user = false): string {
+function textOf(node: HTMLElement, user = false, firstTextOnly = false): string {
   const parts: string[] = [];
   function read(current: Node): void {
     if (current.nodeType === 1 && (current as Element).matches('button, [role="button"], nav, script, style, svg, [aria-hidden="true"], [contenteditable="true"]')) return;
@@ -24,13 +24,20 @@ function textOf(node: HTMLElement, user = false): string {
     if (user && current !== node && current.nodeType === 1 &&
       !parts.some(part => part.trim()) && speakerLabel(current as Element) &&
       (current as Element).matches(speakerLabelSelector + ',[data-conversation-role="user"]')) return;
-    if (current.nodeType === 3) parts.push(current.nodeValue ?? '');
-    else for (const child of current.childNodes) read(child);
+    if (current.nodeType === 3) {
+      const value = current.nodeValue ?? '';
+      if (!firstTextOnly || value.trim()) parts.push(value);
+    } else for (const child of current.childNodes) {
+      read(child);
+      if (firstTextOnly && parts.length) break;
+    }
   }
   read(node);
   return parts.join('').trim();
 }
-export function readTurns(roots?: ParentNode[]): Turn[] {
+// Geometry and indexing need complete prompt bodies but only the presence of
+// assistant content. Return-position witnesses must use the full version.
+export function readTurns(roots?: ParentNode[], mode: 'full' | 'layout' = 'full'): Turn[] {
   const turns: Turn[] = [], seen = new Set<HTMLElement>();
   const mains = [...document.querySelectorAll('main')];
   const liveMains = mains.filter(main => {
@@ -87,11 +94,11 @@ export function readTurns(roots?: ParentNode[]): Turn[] {
       if (sentinel) {
         const content = candidate.closest<HTMLElement>('[data-conversation-role="assistant"], [data-message-author-role="assistant"]') ?? candidate.parentElement;
         // Empty sentinels and a shared user/assistant group are not return anchors.
-        if (!content || content === group || !textOf(content) || content.matches(userMarker) || content.querySelector(userMarker)) continue;
+        if (!content || content === group || !textOf(content, false, true) || content.matches(userMarker) || content.querySelector(userMarker)) continue;
         node = content;
       }
       if (seen.has(node)) continue;
-      const body = textOf(node, role === 'user');
+      const body = textOf(node, role === 'user', mode === 'layout' && role === 'assistant');
       const text = role === 'user' && isSpeakerLabel(body) ? '' : body;
       if (role === 'assistant' && !text) continue;
       // A stable empty user placeholder is hydration, not evidence of an attachment.
