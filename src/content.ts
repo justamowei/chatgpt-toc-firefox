@@ -2,7 +2,7 @@ import { HistoryError, loadHistory } from './history';
 import { PageObservation } from './observation';
 import { DEFAULT_SETTINGS, IndexStore, Navigator, normalize, validSettings, type NavState, type Position } from './core';
 import { DomAdapter, type Direction } from './dom';
-import { supported, BUILD_REVISION } from './config';
+import { supported, BUILD_REVISION, BATCH_PAGES, FIXTURE } from './config';
 import { styles } from './styles';
 import { cancelsNavigation } from './interaction';
 import { conversationContext, PersistentIndex, runtimeIndexBackend } from './persistence';
@@ -67,7 +67,7 @@ function start(): Instance {
   const footer = make('footer');
   const earlier = button('收集整段對話', () => { void navigate(null); }); earlier.id = 'toc-earlier';
   let historyTask: AbortController | null = null;
-  let historyReport = { state: 'idle', pages: 0, count: 0 };
+  let historyReport: { state: string; pages: number; count: number; requestedTurns?: number } = { state: 'idle', pages: 0, count: 0 };
   const complete = make('button', '', '背景讀取');
   complete.type = 'button'; complete.id = 'toc-complete';
   complete.title = '使用目前登入狀態唯讀取得這段對話，提問會依目錄設定保存在本機。無須捲動。';
@@ -363,7 +363,7 @@ function start(): Instance {
     if (store.context === location.origin + location.pathname && adapter.readRemoved(records).length) collect(undefined, records);
     if (refreshTimer === undefined) refreshTimer = setTimeout(() => { refreshTimer = undefined; collect(); render(); }, 120);
   }
-  async function readHistory(): Promise<void> {
+  async function readHistory(largePages = BATCH_PAGES && FIXTURE): Promise<void> {
     if (!alive || clearing || navigationPending || historyTask || navigator.state === 'loading') return;
     const context = location.origin + location.pathname;
     if (pendingRestore) await pendingRestore;
@@ -380,7 +380,7 @@ function start(): Instance {
         if (!current()) { task.abort(); return; }
         historyReport.pages = pages;
         showProgress('已讀取 ' + pages + ' 頁，正在核對對話…', '背景讀取');
-      }, { origin: location.origin, limits: { pageBytes: 8 * 1024 * 1024, totalBytes: 48 * 1024 * 1024,
+      }, { origin: location.origin, largePages, limits: { pageBytes: 8 * 1024 * 1024, totalBytes: 48 * 1024 * 1024,
         totalMs: 120000, pageMs: 15000, maxPages: 200, maxDepth: 64 } });
       if (!current()) return;
       refresh();
@@ -388,7 +388,7 @@ function start(): Instance {
       const outcome = store.importHistory(result.entries);
       if (outcome !== 'ok') throw new HistoryError(outcome === 'capacity' ? 'limit' : 'changed');
       adapter.bindHistory(result);
-      historyReport = { state: 'loaded', pages: result.pages, count: result.entries.length };
+      historyReport = { state: 'loaded', pages: result.pages, count: result.entries.length, requestedTurns: result.requestedTurns };
       persistence.schedule();
       showNavigation('idle', '已讀取伺服器分支 ' + result.entries.length + ' 則提問，共 ' + result.pages + ' 頁。');
     } catch (error) {
@@ -410,7 +410,7 @@ function start(): Instance {
       }
     }
   }
-  async function navigate(id: string | null, trusted = false): Promise<void> {
+  async function navigate(id: string | null, trusted = false, batch = BATCH_PAGES && FIXTURE): Promise<void> {
     if (!alive || clearing) return;
     const started = performance.now();
     observation.note(id === null ? 'collect-request' : 'navigate-request', id ?? undefined);
@@ -442,7 +442,7 @@ function start(): Instance {
     if (!alive || token !== navigationToken || epoch !== store.epoch) return;
     returnPosition = position; returnEpoch = epoch; render();
     delete host.dataset.restored;
-    adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined, trusted, started);
+    adapter.begin(id === null ? collectionSettings.collectionWaitMinutes * 60_000 : undefined, trusted, started, batch);
     targetWitness = entry ? { id: entry.id, text: entry.text } : null;
     const result = await navigator.run(id, id === null ? collectionSettings.collectionMinutes * 60_000 : undefined, entry?.stable === false);
     if (!alive || token !== navigationToken) return;
@@ -615,7 +615,9 @@ function start(): Instance {
     delete world.__chatgptToc;
   }
   LIVE_TEST: installLiveTest(__LIVE_TITLE__, {
-    footer, status, store, adapter, navigator, signal: events.signal, cancel, readHistory, navigate,
+    footer, status, store, adapter, navigator, signal: events.signal, cancel,
+    readHistory: () => readHistory(BATCH_PAGES),
+    navigate: (id, trusted) => navigate(id, trusted, BATCH_PAGES),
     history: () => historyReport,
     busy: () => !!(clearing || pendingRestore || navigationPending || historyTask || navigator.state === 'loading'),
   });

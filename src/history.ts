@@ -15,6 +15,7 @@ export interface HistorySnapshot {
   exhausted: true;
   screenVerified: false;
   revisionVerified: boolean;
+  requestedTurns?: number;
 }
 export interface HistoryLimits {
   totalMs: number; pageMs: number; maxPages: number; maxMessages: number;
@@ -26,7 +27,7 @@ export const HISTORY_LIMITS: Readonly<HistoryLimits> = Object.freeze({
   pageBytes: 2 * 1024 * 1024, totalBytes: 16 * 1024 * 1024, textChars: 262_144,
   maxRetries: 2, retryDelayMs: 10_000, maxDepth: 32,
 });
-export interface HistoryDependencies { fetch?: typeof fetch; limits?: Partial<HistoryLimits>; origin?: string; }
+export interface HistoryDependencies { fetch?: typeof fetch; limits?: Partial<HistoryLimits>; origin?: string; largePages?: boolean; }
 export type HistoryErrorCode = 'unsupported-url' | 'aborted' | 'timeout' | 'access-denied' | 'http' | 'rate-limit' | 'schema' | 'limit' | 'changed';
 export class HistoryError extends Error {
   constructor(public readonly code: HistoryErrorCode, public readonly detail?: 'page-bytes' | 'total-bytes') { super(`History ${code}`); this.name = 'HistoryError'; }
@@ -224,7 +225,8 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
       boundedShape(value, limits); return value;
     } finally { void reader.cancel().catch(() => {}); }
   }
-  async function request(route: string, token?: string, allow404 = false, session = false): Promise<unknown | null> {
+  const smallerPage = Symbol('smaller-page');
+  async function request(route: string, token?: string, allow404 = false, session = false, tryLarge = false): Promise<unknown | null> {
     const target = origin + route;
     for (let attempt = 0; ; attempt++) {
       active(controller.signal);
@@ -239,6 +241,9 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
         active(own.signal);
         if (response.redirected || (response.url && response.url !== target)) fail('http');
         if (response.status === 401 || response.status === 403) fail('access-denied');
+        if (tryLarge && [400, 413, 422].includes(response.status)) {
+          void response.body?.cancel().catch(() => {}); return smallerPage;
+        }
         if (response.status === 404 && allow404) { void response.body?.cancel().catch(() => {}); return null; }
         if (response.status === 429) {
           void response.body?.cancel().catch(() => {});
@@ -265,8 +270,18 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
     const session = record(await request('/api/auth/session', undefined, false, true));
     const token = session.accessToken ?? session.access_token;
     if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/=-]{1,8192}$/.test(token) || (session.accessToken && session.access_token && session.accessToken !== session.access_token)) fail('access-denied');
-    const base = `/backend-api/conversations/${conversation}?include_has_versions=true&num_turns=25`;
-    const first = await request(base, token, true);
+    const routeFor = (turns: number) => `/backend-api/conversations/${conversation}?include_has_versions=true&num_turns=${turns}`;
+    let requestedTurns = deps.largePages ? 100 : 25;
+    let base = routeFor(requestedTurns);
+    let first = await request(base, token, true, false, requestedTurns === 100).catch(error => {
+      if (requestedTurns === 100 && error instanceof HistoryError && error.detail === 'page-bytes') return smallerPage;
+      throw error;
+    });
+    if (first === smallerPage) {
+      requestedTurns = 25;
+      base = routeFor(requestedTurns);
+      first = await request(base, token, true);
+    }
     let source: HistorySnapshot['source'], messages: ApiMessage[], pages: number, hasRevision: boolean;
     if (first === null) {
       source = 'legacy-api'; const route = `/backend-api/conversation/${conversation}`;
@@ -300,7 +315,8 @@ export async function loadHistory(url: string, signal: AbortSignal, progress?: (
     const entries: HistoryEntry[] = visible.filter(m => m.role === 'user').map(m => ({ id: m.id, text: m.text, screenText: m.screenText, stable: true }));
     if (!entries.length) fail('schema');
     const branch = await fingerprint(messages, source, controller.signal); active(controller.signal);
-    return { conversation, branch, source, entries, messageIds: visible.map(m => m.id), messages: visible.map(m => ({ id: m.id, role: m.role as 'user' | 'assistant' })), pages, exhausted: true, screenVerified: false, revisionVerified: hasRevision };
+    return { conversation, branch, source, entries, messageIds: visible.map(m => m.id), messages: visible.map(m => ({ id: m.id, role: m.role as 'user' | 'assistant' })), pages, exhausted: true, screenVerified: false, revisionVerified: hasRevision,
+      ...(deps.largePages && source === 'paginated-api' ? { requestedTurns } : {}) };
   } catch (error) {
     if (controller.signal.aborted) active(controller.signal);
     throw error instanceof HistoryError ? error : new HistoryError('schema');

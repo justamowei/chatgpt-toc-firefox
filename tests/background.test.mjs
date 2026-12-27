@@ -3,14 +3,15 @@ import assert from 'node:assert/strict';
 import { transform } from 'esbuild';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 await mkdir('artifacts/background', { recursive: true });
-for (const name of ['core', 'config', 'persistence', 'native-navigation', 'background']) {
+for (const name of ['core', 'config', 'persistence', 'native-navigation', 'page-batch', 'background']) {
   const result = await transform(await readFile(`src/${name}.ts`, 'utf8'), {
     loader: 'ts', format: 'esm', target: 'es2022', define: { __FIXTURE__: 'false', __REVISION__: '"mock"' },
   });
-  await writeFile(`artifacts/background/${name}.mjs`, result.code.replace(/from "\.\/(core|config|persistence|native-navigation)"/g, 'from "./$1.mjs"'));
+  await writeFile(`artifacts/background/${name}.mjs`, result.code.replace(/from "\.\/(core|config|persistence|native-navigation|page-batch)"/g, 'from "./$1.mjs"'));
 }
 const { IndexStore } = await import('../artifacts/background/core.mjs');
 const { CACHE_KEY } = await import('../artifacts/background/persistence.mjs');
+const { pageRule, servePageBatch } = await import('../artifacts/background/page-batch.mjs');
 const migration = 'toc-v033-settings-migrated';
 const event = () => { const listeners = []; return { listeners, addListener: listener => { listeners.push(listener); }, emit: (...args) => listeners.map(listener => listener(...args)) }; };
 const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -46,6 +47,50 @@ async function setup(initial = {}, granted = true) {
   return { mock, values, writes, calls, registered, options, page, send, grant: value => { granted = value; }, setTab: value => { currentTab = value; } };
 }
 const state = context => { const store = new IndexStore(); store.merge({ context, branch: 'branch', entries: [{ id: 'a', text: 'local prompt', stable: true }] }); return store.exportState(); };
+
+test('page batching only expands older GETs in the exact tab and conversation, preserving larger pages', () => {
+  const uuid = '00000000-1234-4321-9876-000000000001';
+  const context = 'https://chatgpt.com/g/custom/c/'+uuid;
+  const base = 'https://chatgpt.com/backend-api/conversations/'+uuid+'?';
+  const rule = pageRule(17,context,100,3);
+  assert.deepEqual(rule.condition.tabIds,[17]);
+  assert.deepEqual(rule.condition.requestMethods,['get']);
+  assert.deepEqual(rule.condition.resourceTypes,['xmlhttprequest']);
+  assert.deepEqual(rule.condition.initiatorDomains,['chatgpt.com']);
+  assert.equal(rule.action.redirect.transform.queryTransform.addOrReplaceParams[0].value,'100');
+  const matches = new RegExp(rule.condition.regexFilter);
+  for (const q of ['before=cursor','include_has_versions=true&before=1&num_turns=10','num_turns=25&foo=a&before=abc%2B']) {
+    assert.ok(matches.test(base+q));
+    assert.ok(!matches.test(base.replace(uuid,uuid+'a')+q));
+    assert.ok(!matches.test(base.replace('chatgpt.com','chatgptXcom')+q));
+  }
+  for (const q of ['num_turns=10','num_turns=100&before=z','before=x&num_turns=125','before=&num_turns=1','after=1&num_turns=10']) {
+    assert.ok(!matches.test(base+q));
+  }
+  const small = new RegExp(pageRule(17,context,25,4).condition.regexFilter);
+  assert.ok(small.test(base+'before=1&num_turns=10'));
+  assert.ok(!small.test(base+'before=1&num_turns=25'));
+  for (const bad of ['https://example.org/c/'+uuid,'https://chatgpt.com/c/a',context+'?x']) assert.equal(pageRule(17,bad,100,1),null);
+  assert.equal(pageRule(17,context,5000,1),null);
+});
+
+test('cancellation while Firefox is installing a page rule removes it as soon as the install completes', async () => {
+  const {mock,page,setTab} = await setup();
+  const context = 'https://chatgpt.com/c/00000000-1234-4321-9876-000000000001';
+  setTab({id:1,url:context,incognito:false});
+  const updates = [];
+  let installed;
+  mock.declarativeNetRequest = { updateSessionRules: async change => {
+    updates.push(change);
+    if (change.addRules) await new Promise(resolve=>{installed=resolve;});
+  } };
+  const port = {name:'toc-page-batch', sender:page, onMessage:event(), onDisconnect:event(), disconnect(){}, postMessage(){assert.fail('late reply');}};
+  servePageBatch(port);
+  const [job] = port.onMessage.emit({context,turns:100});
+  await settle();
+  port.onDisconnect.emit(); installed(); await job;
+  assert.deepEqual(updates[1],{removeRuleIds:[updates[0].addRules[0].id]});
+});
 
 test('renderer probes only read the live top-level conversation and reject invalid geometry', async () => {
   const {send,page,mock,setTab,options} = await setup();

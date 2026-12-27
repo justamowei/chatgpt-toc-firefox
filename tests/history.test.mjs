@@ -53,6 +53,20 @@ test('HIST-01: 200 prompts are read in exact chronological order with only fixed
   assert.ok(!JSON.stringify(snapshot).includes(token));
 });
 
+test('larger history pages keep the same cursor chain and head verification, falling back only on page-size errors', async () => {
+  const latest = page([msg('u2')], true, 'cursor-25');
+  const older = page([msg('u1')]);
+  for (const rejected of [false, true]) {
+    const responses = [...(rejected ? [status(422)] : []), latest, older, latest];
+    const {snapshot, calls} = await run(responses, {deps:{largePages:true}});
+    assert.equal(snapshot.requestedTurns, rejected ? 25 : 100);
+    assert.deepEqual(calls.slice(1).map(c=>new URL(c.url).searchParams.get('num_turns')),rejected ? ['100','25','25','25'] : ['100','100','100']);
+    assert.equal(new URL(calls.at(-2).url).searchParams.get('before'),'cursor-25');
+  }
+  assert.equal((await reject([status(403)],'access-denied',{largePages:true})).length,2);
+  await reject([latest,older,page([msg('u2','user','changed')],true,'cursor-25')],'changed',{largePages:true});
+});
+
 test('HIST-02: custom GPT path works, but bad IDs, arbitrary origins and origin injection never request', async () => {
   const p = page(); assert.equal((await run([p, p], { url: `https://chatgpt.com/g/g-project-slug/c/${uuid}` })).snapshot.conversation, uuid);
   for (const invalid of [`https://evil.test/c/${uuid}`, `https://chatgpt.com/share/${uuid}`, `https://chatgpt.com/c/${uuid}/other`, 'https://chatgpt.com/c/not-a-uuid', `https://user:pass@chatgpt.com/c/${uuid}`]) {

@@ -5,6 +5,8 @@ Use Node.js 24.12.0 and npm 11.6.2. From the extracted source directory run
     npm ci --include=dev
     npm run build:firefox
 
+The optional local benchmark is documented in [the r2 test notes](docs/navigation-0.3.12-r2.md). The ordinary build excludes the test controls and the temporary pagination rule. The local batch test build contains its target title and has an extra permission. Do not distribute that build.
+
 Compare the contents of dist/firefox with the submitted add-on. The build uses esbuild to bundle local TypeScript into three scripts. No secrets or browser account are required for building.
 
 To test, open a saved conversation on https://chatgpt.com in a normal Firefox window while logged in. Click the toolbar action and open the directory with Shift+O. Select 背景讀取 to read the current conversation without scrolling. Select a prompt to locate its original message. 收集整段對話 is the alternative in-page scrolling collector.

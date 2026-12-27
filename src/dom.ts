@@ -1,5 +1,6 @@
 import { IndexStore, type Entry, type NavigationAdapter, type Position, type Snapshot } from './core';
-import { FIXTURE } from './config';
+import { FIXTURE, BATCH_PAGES } from './config';
+import { requestPageBatch } from './page-batch';
 import { readTurns } from './turns';
 import { estimateRankTop, HeightLedger } from './geometry';
 import { CollectionBoundaryWitness, type BoundaryStatus } from './collection-policy';
@@ -13,6 +14,7 @@ type RankProbe = { root: HTMLElement; extent: number; width: number; height: num
 type RenderReport = {
   state: 'off' | 'ready' | 'unavailable' | 'paging' | 'range' | 'geometry';
   queries: number; pages: number; corrections: number; firstAlignmentMs?: number; stableMs?: number;
+  batch?: 'active' | 'disabled' | 'expired';
 };
 const turnScopeSelector = '[data-testid^="conversation-turn-"], [data-turn-id][data-turn], [data-turn-key]';
 const mountSelector = turnScopeSelector + ', [data-user-message-bubble], [data-message-author-role="user"], [data-conversation-role="user"]';
@@ -83,12 +85,15 @@ export class DomAdapter implements NavigationAdapter {
   private triedMeasuredJump = false;
   private triedMessageAnchor = false;
   private rankProbe: RankProbe | 'done' | null = null;
-  private history: { epoch: number; ids: string[]; prefix: string; ranks: Map<string, number>; owners: Map<string, string> } | null = null;
+  private history: { epoch: number; ids: string[]; prefix: string; ranks: Map<string, number>; owners: Map<string, string>; requestedTurns?: number } | null = null;
   private renderer: RenderReport = { state: 'off', queries: 0, pages: 0, corrections: 0 };
   private navigationStarted = 0;
   private pageHead: { root: HTMLElement; extent: number; rank: number } | null = null;
   private lastHead: { root: HTMLElement; extent: number; rank: number; batch?: number } | null = null;
   private triedRow = false;
+  private retriedPage = false;
+  private lastLayoutPage = -1;
+  private batchRequested = false;
   private triedNeighbor = false;
   private pagedExtent = -1;
   private adjacent = new Map<string, string>();
@@ -419,12 +424,14 @@ export class DomAdapter implements NavigationAdapter {
       if (message.role === 'user') owner = prefix + message.id;
       else if (owner) owners.set(message.id, owner);
     }
-    this.history = { epoch: this.store.epoch, ids, prefix, ranks, owners };
+    this.history = { epoch: this.store.epoch, ids, prefix, ranks, owners, requestedTurns: snapshot.requestedTurns };
   }
-  begin(waitMs?: number, trusted = false, started = performance.now()): void {
+  begin(waitMs?: number, trusted = false, started = performance.now(), batch = false): void {
+    this.batchRequested = trusted && batch;
     this.navigationStarted = started;
     this.renderer = { state: trusted && this.history ? 'ready' : 'off', queries: 0, pages: 0, corrections: 0 };
     this.pageHead = this.lastHead = null; this.triedRow = this.triedNeighbor = false; this.pagedExtent = -1;
+    this.retriedPage = false; this.lastLayoutPage = -1;
     this.unconfirmedDirection = 'older'; this.reversedUnconfirmed = false;
     this.lastGap = null; this.triedMeasuredJump = false; this.triedMessageAnchor = false; this.rankProbe = null;
     this.retriedEviction = false; this.timings = [];
@@ -561,6 +568,8 @@ export class DomAdapter implements NavigationAdapter {
             this.retriedEviction = true;
             this.rankProbe = null;
             this.triedMessageAnchor = false;
+            this.triedRow = false;
+            if (this.renderer.state === 'geometry') this.renderer.state = 'ready';
             this.recordTiming('align', settleStarted, 'evicted');
             return false;
           }
@@ -799,6 +808,7 @@ export class DomAdapter implements NavigationAdapter {
     const report = this.renderer;
     if (report.state !== 'ready' && report.state !== 'paging') return null;
     report.queries++;
+    this.lastLayoutPage = report.pages;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const hint: TurnLayout | null = await Promise.race([
@@ -870,7 +880,8 @@ export class DomAdapter implements NavigationAdapter {
     const newerPage = head && head.root === root && extent > head.extent + 2 && target < head.rank;
     // Without renderer metadata only head for the boundary on strong evidence
     // of a short loaded suffix. Re-evaluate after each actual prepend.
-    const pitch = points[1]?.rank === edge.rank+1 ? points[1].top - edge.top : 0;
+    const pitch = points[1]?.rank === edge.rank+1 ? points[1].top - edge.top :
+      points.length === 1 ? edge.bottom - edge.top : 0;
     const shortSuffix = origin === undefined && edge.rank - target >= 12 && pitch > 0 &&
       edge.top < .3 * edge.rank * Math.min(pitch, (extent-edge.top)/(h.ids.length-edge.rank));
     if (!layout?.present && direction !== 'newer' && target < edge.rank &&
@@ -998,10 +1009,16 @@ export class DomAdapter implements NavigationAdapter {
     const anchor = this.messageAnchor(root, target, window);
     if (anchor !== null) return { method: 'message-anchor', top: anchor };
     if (hasGap) return null;
+    // Real pagination reflows answers and invalidates previously measured
+    // spans. Prefer the current renderer's row over a sum of older heights.
+    const raw = this.historyId(target);
+    if (raw && layout?.top != null) {
+      const plan = this.historyJump(root, raw, window, knownDirection, layout);
+      if (plan) return plan;
+    }
     const measured = this.measuredJump(root, target, direction);
     if (measured !== null) return { method: 'measured-jump', top: measured };
-    const raw = this.historyId(target);
-    if (raw) {
+    if (raw && layout?.top == null) {
       const plan = this.historyJump(root, raw, window, knownDirection, layout);
       if (plan) return plan;
     }
@@ -1040,6 +1057,10 @@ export class DomAdapter implements NavigationAdapter {
     const raw = targetId && this.historyId(targetId);
     let layout: TurnLayout | null = null;
     if (raw && targetId) {
+      // A busy page can exceed the 400ms query budget while prepending.
+      // Probe again after progress, without blocking each scroll on a miss.
+      if (this.renderer.state === 'unavailable' && this.renderer.pages >= this.lastLayoutPage + 2)
+        this.renderer.state = 'ready';
       if (this.renderer.state === 'ready' || this.renderer.state === 'paging') layout = await this.queryLayout(raw);
       if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname) return false;
       // A second scroll event may have replaced every row during the query
@@ -1063,6 +1084,13 @@ export class DomAdapter implements NavigationAdapter {
     const resume = targetId === null ? this.collectedRun(root, window) : null;
     const jump: Jump | null = resume ? { method: 'measured-jump', top: resume.top }
       : this.planJump(root, targetId, window, direction, !!gap, knownDirection, layout);
+    BATCH_ONLY: if (BATCH_PAGES && this.batchRequested && jump?.method === 'history-page' && this.history?.requestedTurns &&
+        this.renderer.state !== 'off' && !this.renderer.batch) {
+      const report = this.renderer;
+      await requestPageBatch(context, this.history.requestedTurns, signal, state => { report.batch = state; });
+      if (signal.aborted || epoch !== this.store.epoch || context !== location.origin + location.pathname ||
+          !root.isConnected || targetId && this.mounted(targetId)) return false;
+    }
     const gapJump = gap && (!previousGap || gap.root !== previousGap.root || gap.older !== previousGap.older ||
       gap.newer !== previousGap.newer || Math.abs(gap.top - previousGap.top) > 2);
     const phase: LoadReport['phase'] = jump !== null ? 'jump' : targetId === null && this.collection ? 'head' : 'scan';
@@ -1207,7 +1235,7 @@ export class DomAdapter implements NavigationAdapter {
               this.rankProbe = null;
               finish(true, 'prepended'); return;
             }
-            if (offset !== undefined && offset < 0 && elapsed < Math.min(1800,timeout-200)) {
+            if (offset !== undefined && offset < 0 && elapsed < Math.min(this.renderer.batch === 'active' ? 3200 : 2000,timeout-200)) {
               schedulePoll(document.hidden ? 160 : 48);
               return;
             }
@@ -1251,9 +1279,24 @@ export class DomAdapter implements NavigationAdapter {
             if (!finished) schedulePoll(16);
             return;
           }
+          // A page can take longer than a row to appear. Never let a stalled
+          // prepend disable rank correction for the rest of the navigation.
+          if (jump?.method === 'history-page' && currentRoot === root && !newMount &&
+              currentRoot.scrollTop <= 2 && elapsed >= 1800) {
+            if (!this.retriedPage) {
+              this.retriedPage = true;
+              this.pagedExtent = -1;
+            }
+            finish(false, 'page-wait'); return;
+          }
           // Some renderers only mount at the live edge. If a measured probe
           // leaves that same window in place, resume from the original anchor.
-          if (jump !== null && elapsed >= (document.hidden ? 1350 : 900) && currentRoot === root && !newMount &&
+          const waitingForRows = jump && raw && !newMount && currentRoot === root &&
+            Math.abs(root.scrollTop - attempt.before) >= root.clientHeight && !this.readingReference(targetId!, root);
+          if (waitingForRows && elapsed < Math.min(2400, timeout - 200)) {
+            schedulePoll(document.hidden ? 160 : 80); return;
+          }
+          if (jump !== null && jump.method !== 'history-page' && elapsed >= (document.hidden ? 1350 : 900) && currentRoot === root && !newMount &&
             root.scrollHeight === attempt.heightBefore &&
             Math.abs(root.scrollTop - clampScrollTop(root, attempt.requested)) < 2) {
             this.rankProbe = 'done';

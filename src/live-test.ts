@@ -1,4 +1,4 @@
-import { BUILD_REVISION } from './config';
+import { BATCH_PAGES, BUILD_REVISION } from './config';
 import type { IndexStore, Navigator } from './core';
 import type { DomAdapter } from './dom';
 import { conversationContext } from './persistence';
@@ -32,15 +32,33 @@ function download(json: string): void {
   try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 30000); }
 }
 
+// Resource Timing gives the original request name, not necessarily the
+// post-redirect page size. Only emit counts, never any URL or cursor.
+function pageRequests(started: number): object {
+  const path = location.origin + '/backend-api/conversations/' + location.pathname.split('/').filter(Boolean).at(-1);
+  let total = 0, older = 0, withSize = 0, ms = 0;
+  for (const entry of performance.getEntriesByType('resource')) {
+    if (entry.startTime < started || !entry.name.startsWith(path + '?')) continue;
+    const query = new URL(entry.name).searchParams;
+    total++; ms += entry.duration;
+    if (query.has('before')) {
+      older++;
+      if (query.has('num_turns')) withSize++;
+    }
+  }
+  return { total, older, withSize, ms: Math.round(ms) };
+}
+
 // Included only in the local, title-scoped build. No control endpoint, message
 // listener, tab enumeration, or access to the history response in this runner.
 export function installLiveTest(title: string, session: Session): void {
   const { footer, status, signal, store, adapter, navigator } = session;
   const start = document.createElement('button'), save = document.createElement('button');
   start.id = 'toc-live-test'; start.type = save.type = 'button';
-  const label = '實測跳轉並下載';
+  const label = BATCH_PAGES ? '批次實測並下載' : '實測跳轉並下載';
   start.textContent = label;
   start.title = '背景讀取後跳到中間、最後、第一、最後一筆提問。將效能報告下載到本機。按 Esc 停止。';
+  if (BATCH_PAGES) start.title += '向上補頁時會在此分頁暫時提高目前對話的分頁筆數。';
   save.textContent = '重存報告'; save.hidden = true;
   footer.prepend(start, save);
   let latest = '', reportContext = '';
@@ -99,13 +117,13 @@ export function installLiveTest(title: string, session: Session): void {
         const trace: object[] = [];
         const prior = adapter.lastLoadReport;
         adapter.onStep = () => {
-          const { timings, scroll, lastAttempt } = adapter.diagnostic();
+          const { timings, scroll, lastAttempt, renderer } = adapter.diagnostic();
           const timing = timings.at(-1)!;
           const visible = adapter.nearestVisiblePrompt();
           // An answer may fill the viewport without its prompt. Retain a
           // separate estimate from the ordered history in that case.
           const distance = visible ? null : adapter.distanceTo(ids[0]);
-          trace.push({ ...timing, atMs: Math.round(performance.now() - started),
+          trace.push({ ...timing, atMs: Math.round(performance.now() - started), layout: renderer.state, batch: renderer.batch,
             visible: visible ? ranks.get(visible) ?? null : null, inferred: distance === null ? null : distance + 1,
             mounted: store.mounted.size, top: scroll.top, height: scroll.height,
             requested: timing.method === 'align' ? undefined : lastAttempt?.requested });
@@ -120,7 +138,7 @@ export function installLiveTest(title: string, session: Session): void {
         const verified = result === 'located' && adapter.canLocate(id) && adapter.nodes.get(id)?.getAttribute('data-toc-located') === id;
         jumps.push({ target, result, verified, ms: Math.round(performance.now() - started),
           reason: ran ? navigator.lastStopReason : 'unselectable', steps: ran ? load.steps : 0,
-          renderer: ran ? renderer : null, geometry, prompts, trace });
+          renderer: ran ? renderer : null, requests: pageRequests(started), geometry, prompts, trace });
         if (!verified) { report.outcome = 'miss'; return; }
       }
       report.outcome = 'complete';

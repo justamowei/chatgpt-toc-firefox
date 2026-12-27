@@ -18,8 +18,9 @@ function conversation(mode, conversationId) {
   if (mode === 'near') heights[59] = 160;
   const y = [0];
   for (const h of heights) y.push(y.at(-1) + h);
-  let first = ['model','plain','cancel','head','pinned','late','range','answers','separate'].includes(mode) ? 120 : 0;
-  let pending = false;
+  let first = ['model','plain','cancel','head','pinned','late','range','answers','separate','solo'].includes(mode) ? 120 : 0;
+  if (mode==='batch') first = 127;
+  let pending = false, deferred = false;
   const props = {conversationId, entries: [], turnListApi: {
     getEntryGeometry(key) {
       const i = Number(key.slice(1));
@@ -28,7 +29,7 @@ function conversation(mode, conversationId) {
     },
   }};
   if (mode === 'range' || mode === 'near') delete props.turnListApi;
-  if (['model','cancel','head','range','near'].includes(mode)) {
+  if (['model','cancel','head','range','near','batch'].includes(mode)) {
     const tree = {child:{memoizedProps:props}, stateNode:{}};
     tree.stateNode.current = tree;
     root.__reactFiber$fixture = {return:tree};
@@ -40,9 +41,9 @@ function conversation(mode, conversationId) {
     }));
   }
   function mount() {
-    const start = Math.min(130, Math.max(first, y.findLastIndex(v=>v<=root.scrollTop+y[first]+1)));
+    const start = Math.min(mode === 'solo' ? 131 : 130, Math.max(first, y.findLastIndex(v=>v<=root.scrollTop+y[first]+1)));
     track.replaceChildren();
-    for (const i of [start,start+1]) {
+    for (const i of mode === 'solo' ? [start] : [start,start+1]) {
       const row = document.createElement('section');
       row.dataset.turnKey='u'+i;
       row.style.cssText = 'position:absolute;width:100%;top:'+(y[i]-y[first])+'px;height:'+heights[i]+'px';
@@ -74,12 +75,28 @@ function conversation(mode, conversationId) {
   root.scrollTop = mode === 'near' ? y[60] + 100 : root.scrollHeight;
   mount();
   root.addEventListener('scroll', ()=>{
+    // The delayed mount may still be in flight when the old 900ms probe
+    // gives up. A second scroll then replaces that pending viewport.
+    if (mode === 'deferred' && window.trace && !deferred) {
+      deferred = true;
+      setTimeout(mount, 1150);
+      return;
+    }
     mount();
     if (root.scrollTop > 2 || pending || !first) return;
     pending = true;
-    setTimeout(()=>{
+    setTimeout(async ()=>{
       const old = first;
-      first = Math.max(0,first-12);
+      let size = 12;
+      if (mode==='batch') {
+        const route = '/backend-api/conversations/'+conversationId;
+        const query = old===127 ? '?before=abc%2Bdef%3D&num_turns=10' : '?num_turns=10&before=abc%2Bdef%3D';
+        const check = await Promise.all([route+'?num_turns=10',route+'0'+query].map(u=>fetch(u).then(r=>r.json())));
+        const data = await fetch(route+query,{headers:{Authorization:'Bearer fixture-native'}}).then(r=>r.json());
+        (window.batches ??= []).push([data.turns,data.cursor,...check.map(d=>d.turns)]);
+        size = Math.floor(data.turns/2);
+      }
+      first = Math.max(0,first-size);
       layout();
       // Retain the old IDs while the site corrects its own scroll anchor.
       if (mode === 'late') {
@@ -105,6 +122,7 @@ const live = process.env.TOC_MODE === 'live';
 let historyRequests = 0, denyHistory = false;
 const session = await fixtureSession(live ? 'artifacts/firefox-live-test' : 'artifacts/firefox-render-navigation', {
   liveTitle: live ? '合成長對話' : undefined,
+  batch: live || process.env.TOC_MODE==='batch',
   handleRequest(req,res) {
     const url = new URL(req.url,'http://localhost');
     res.setHeader('Content-Type','application/json');
@@ -118,6 +136,12 @@ const session = await fixtureSession(live ? 'artifacts/firefox-live-test' : 'art
       res.end(JSON.stringify({accessToken:'synthetic'}));
     }
     else if (url.pathname.startsWith('/backend-api/conversations/')) {
+      if (process.env.TOC_MODE==='batch' && req.headers.authorization!=='Bearer synthetic') {
+        if (url.searchParams.get('num_turns')==='100' && req.headers.authorization!=='Bearer fixture-native')
+          throw new Error('same-origin page authorization was lost');
+        res.end(JSON.stringify({turns:Number(url.searchParams.get('num_turns')),cursor:url.searchParams.get('before')}));
+        return true;
+      }
       const end = Number(url.searchParams.get('before') || count), start = Math.max(0,end-pageSize);
       res.end(JSON.stringify({conversation_id:url.pathname.split('/').at(-1),current_node:'a131',
         messages:messages.slice(2*start,2*end),page_info:{has_previous_page:start>0,start_cursor:String(start)}}));
@@ -198,6 +222,8 @@ try {
     const text = await nextReport();
     assert.doesNotMatch(text,/合成長對話|(?:Prompt|Answer) \d+|turn-key|"[ua]\d+"|synthetic|00000000-|http:|127\.0\.0\.1/);
     const report = JSON.parse(text);
+    assert.equal(report.history.requestedTurns,100);
+    assert.equal(report.jumps[0].renderer.batch,'active');
     assert.equal(report.history.count,count);
     assert.equal(report.history.pages,11);
     assert.deepEqual(report.jumps.map(j=>j.target),[66,132,1,132]);
@@ -211,14 +237,15 @@ try {
     assert.equal(await ui("return document.querySelector('[data-toc-located]')?.dataset.tocLocated"),'turn-key:user:u131');
     console.log('PASS scoped self-test, cancellation, local download and privacy',report.jumps.map(j=>[j.target,j.steps,j.renderer.stableMs]));
   }
-  for (const [index,mode] of ['model','shell','plain','skew','head','cancel','range','pinned','late','near','answers','separate'].entries()) {
+  for (const [index,mode] of ['model','shell','plain','skew','head','cancel','range','pinned','late','near','answers','separate','deferred','solo','batch'].entries()) {
+    if (mode==='batch' && process.env.TOC_MODE!=='batch') continue;
     if (process.env.TOC_MODE && process.env.TOC_MODE !== mode) continue;
     const id = '00000000-0000-4000-8000-'+String(index).padStart(12,'0');
     await driver.get(session.url.replace('synthetic',id)+'?mode='+mode);
     await wait(()=>ui('return !!s'));
     assert.equal(await ui("return !!s.querySelector('#toc-live-test')"),false);
     await ui("const b=s.querySelector('.toggle'); if(b.getAttribute('aria-expanded')!=='true')b.click()");
-    await wait(()=>ui("return s.querySelectorAll('#toc-list [data-entry-id]').length===2"));
+    await wait(async ()=>await ui("return s.querySelectorAll('#toc-list [data-entry-id]').length")===(mode==='solo'?1:2));
     const original = await ui("return document.querySelector('main').scrollTop");
     await click('#toc-complete');
     await wait(()=>ui("return s.querySelectorAll('#toc-list [data-entry-id]').length===132"));
@@ -263,6 +290,14 @@ try {
       }
       if (!goal) assert.ok(state.steps <= 12, 'at most one visit per loaded edge');
       if (mode==='skew') assert.ok(state.steps <= 6, 'bounded corrections over an unusually tall answer');
+      if (mode==='deferred') assert.ok(state.steps <= 6 && !state.methods.includes('mounted-edge-anchor'), 'a delayed viewport should still refine the initial jump');
+      if (mode==='solo') assert.ok(state.steps <= 12, 'a one-row window should still reach the previous page');
+      if (mode==='batch') {
+        assert.deepEqual(await ui('return window.batches'),[[100,'abc+def=',10,10],[100,'abc+def=',10,10]]);
+        assert.ok(state.steps<=3);
+        const after=await ui("return fetch('/backend-api/conversations/'+location.pathname.slice(3)+'?before=42&num_turns=10').then(r=>r.json())");
+        assert.equal(after.turns,10,'page-size rule should be released on successful navigation');
+      }
     } catch (e) { failures.push(mode+': '+e.message); }
   }
   assert.deepEqual(failures,[]);

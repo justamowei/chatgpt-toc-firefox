@@ -8,7 +8,8 @@ import firefox from 'selenium-webdriver/firefox.js';
 export async function fixtureSession(folder = 'artifacts/firefox-fixture', options = {}) {
   const artifacts = resolve(folder); await mkdir(artifacts, { recursive: true });
   const live = options.liveTitle;
-  const built = spawnSync(process.execPath, ['scripts/build.mjs', '--fixture', ...(live ? ['--live-test'] : [])], {
+  const batch = options.batch;
+  const built = spawnSync(process.execPath, ['scripts/build.mjs', '--fixture', ...(live ? ['--live-test'] : []), ...(batch ? ['--batch-pages'] : [])], {
     stdio: 'inherit', windowsHide: true, env: { ...process.env, TOC_TEST_TITLE: live ?? '' },
   });
   if (built.status !== 0) throw new Error('Fixture build failed');
@@ -26,7 +27,7 @@ export async function fixtureSession(folder = 'artifacts/firefox-fixture', optio
       .setPreference('browser.download.useDownloadDir', true).setPreference('browser.download.alwaysOpenPanel', false);
     const service = new firefox.ServiceBuilder(binary).setStdio(process.env.TOC_FIREFOX_DEBUG ? 'inherit' : 'ignore').addArguments('--allow-system-access', '--profile-root', profileRoot);
     driver = await new Builder().forBrowser('firefox').setFirefoxOptions(options).setFirefoxService(service).build();
-    const addon = await driver.installAddon(resolve(live ? 'dist/fixture-live' : 'dist/fixture'), true);
+    const addon = await driver.installAddon(resolve('dist/fixture'+(live ? '-live' : '')+(batch ? '-batch' : '')), true);
     await driver.setContext(firefox.Context.CHROME);
     const uuid = await driver.executeScript('return JSON.parse(Services.prefs.getStringPref("extensions.webextensions.uuids"))[arguments[0]]', addon);
     await driver.setContext(firefox.Context.CONTENT);

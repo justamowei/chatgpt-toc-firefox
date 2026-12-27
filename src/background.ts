@@ -1,5 +1,6 @@
 import { normalizeSettings, validMessage, validSettings, type Settings } from './core';
-import { HOSTS, supported } from './config';
+import { HOSTS, supported, BATCH_PAGES } from './config';
+import { servePageBatch } from './page-batch';
 import { CacheBroker, conversationContext } from './persistence';
 import { readTurnLayout } from './native-navigation';
 const cache = new CacheBroker(browser.storage.local);
@@ -53,6 +54,7 @@ function optionsSender(sender: browser.runtime.MessageSender): boolean {
   return sender.id === browser.runtime.id && !sender.tab?.incognito && sender.url === browser.runtime.getURL('options.html');
 }
 browser.runtime.onConnect.addListener(port => {
+  BATCH_ONLY: if (BATCH_PAGES && port.name === 'toc-page-batch') return servePageBatch(port);
   if (port.name !== 'toc-lifecycle' || !port.sender || !contentSender(port.sender)) { port.disconnect(); return; }
   ports.add(port); port.onDisconnect.addListener(() => { ports.delete(port); });
 });
