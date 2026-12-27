@@ -1,6 +1,8 @@
 node_modules/
 dist/
 artifacts/
+/outputs/
+chatgpt-toc-live-*.json
 test-results/
 *.log
 

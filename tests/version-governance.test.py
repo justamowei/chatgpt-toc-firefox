@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -44,7 +45,13 @@ class Governance(unittest.TestCase):
             package = json.loads(local_git("show", baseline["runtimeCommit"] + ":package.json"))
             self.assertEqual((baseline["version"], baseline["revision"]), (package["version"], package["tocRevision"]))
         self.assertEqual(source_version, json.loads(Path("package.json").read_text(encoding="utf-8"))["version"])
-        self.assertEqual([v["tag"] for v in current_catalog["versions"]], list(tags) + ["v0.3.4", "v0.3.5", "v0.4.0", "v0.3.6"])
+        self.assertEqual([v["tag"] for v in current_catalog["versions"]], list(tags) + [
+            "v0.3.4", "v0.3.5", "v0.4.0", "v0.3.6", "v0.3.7", "v0.3.8", "v0.3.9"
+        ])
+        active = [v for v in current_catalog["versions"] if v["status"] != "withdrawn"]
+        self.assertEqual(current_catalog["currentVersion"], active[-1]["version"])
+        self.assertNotIn(current_catalog["versionCorrection"]["wrongTagObject"],
+                         [v["tagObject"] for v in active])
         for name, original in {"v0.3.4": "1cdc2d3e4aa1f7059115a20e6a1ecccafac29e6c", "v0.3.5": "3245ec5e68f5fb45bda22b96daa41ea466621e4b", "v0.4.0": "f64d4454b80935866081ab30210b1f7ebc951f6d"}.items():
             self.assertEqual(next(v["tagObject"] for v in current_catalog["versions"] if v["tag"] == name), original)
         self.assertEqual(current_catalog["maintenanceBranch"], "release/v0.3")
@@ -52,6 +59,12 @@ class Governance(unittest.TestCase):
         self.assertEqual(current_catalog["rollbackV04"]["baselineTag"], "v0.3.5")
         self.assertEqual(current_catalog["versions"][:7], catalog["versions"])
         for version in current_catalog["versions"]:
+            if version["status"] == "withdrawn" and local_git(
+                "show-ref", "--verify", "--quiet", "refs/tags/" + version["tag"], check=False
+            ) == 1:
+                # The public repository omits withdrawn tags. Never recreate them for a test.
+                self.assertEqual(local_git("cat-file", "-t", version["deliveryCommit"]).strip(), "commit")
+                continue
             self.assertEqual(local_git("rev-parse", version["tag"]).strip(), version["tagObject"])
             self.assertEqual(local_git("rev-parse", version["tag"] + "^{}").strip(), version["deliveryCommit"])
         for path in ["package.json", "package-lock.json", "manifests/firefox.json"]:
@@ -63,14 +76,46 @@ class Governance(unittest.TestCase):
                 continue  # r4 selected by the user; the previous implementation stays withdrawn.
             self.assertNotEqual(local_git("show-ref", "--verify", "refs/tags/" + tag, check=False), 0)
 
+    def test_working_revisions_match_their_source_and_current_build(self):
+        candidate = current_catalog.get("workingCandidate")
+        if not candidate:
+            self.skipTest("No active test candidate")
+        previous = candidate["baseCommit"]
+        version = candidate["version"]
+        for number, build in enumerate(candidate["revisions"], start=1):
+            sha = build["runtimeCommit"]
+            self.assertNotEqual(sha, previous)
+            self.assertEqual(local_git("merge-base", "--is-ancestor", previous, sha, check=False), 0)
+            package = json.loads(local_git("show", sha + ":package.json"))
+            self.assertEqual((version, build["revision"]), (package["version"], package["tocRevision"]))
+            self.assertRegex(build["revision"], rf"^\d{{4}}-\d{{2}}-\d{{2}}-v{version.replace('.', '')}-r{number}$")
+            self.assertTrue((Path("docs") / build["report"]).is_file())
+            if "package" in build:
+                self.assertEqual(build["package"], f"chatgpt-toc-v{version}-r{number}.zip")
+                self.assertRegex(build["sha256"], r"^[0-9a-f]{64}$")
+                archive = Path("artifacts/packages") / build["package"]
+                if archive.is_file():
+                    self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), build["sha256"])
+            previous = sha
+        latest = candidate["revisions"][-1]
+        for field in ("revision", "runtimeCommit", "report", "liveStatus"):
+            self.assertEqual(candidate[field], latest[field])
+        current = json.loads(Path("package.json").read_text(encoding="utf-8"))
+        self.assertEqual(candidate["revision"], current["tocRevision"])
+        lock = json.loads(Path("package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(version, lock["packages"][""]["version"])
+
     def test_entrypoint_refuses_local_execution_before_network_or_git(self):
-        with patch.dict(os.environ, {}, clear=True), patch.object(restore.urllib.request, "urlopen") as network, patch.object(restore.subprocess, "run") as process:
+        # Clearing the Windows process environment loses empty Git configuration values.
+        with patch.object(os, "environ", {}), patch.object(restore.urllib.request, "urlopen") as network, patch.object(restore.subprocess, "run") as process:
             with self.assertRaises(SystemExit):
                 restore.main()
             network.assert_not_called()
             process.assert_not_called()
 
     def test_seven_real_local_annotated_tags_match_original_snapshots(self):
+        if local_git("show-ref", "--verify", "--quiet", "refs/tags/v0.2.0", check=False) == 1:
+            self.skipTest("The seven-tag archive requires the withdrawn local v0.2.0 annotation")
         restore.verify_source(local_git, source, catalog, tags)
 
     def test_withdrawn_history_cannot_be_promoted_by_catalog(self):

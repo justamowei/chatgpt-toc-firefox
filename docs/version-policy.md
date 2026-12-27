@@ -45,7 +45,7 @@
 
 已交付版本發現缺陷或撤回時，保留 tag 與原始證據，在版本目錄加入狀態與原因。不得修改歷史快照來掩蓋當時的失敗或缺口。
 
-使用者於 2026-12-02 選定 v0.3.8 r14 為 `main` 基線。版控目錄以 `mainBaseline` 記錄來源、修訂及驗收；`currentVersion` 記錄已固定交付的 tag。
+使用者於 2026-12-07 選定 v0.3.10 r6 為 `main` 基線，接續 2026-12-02 的 v0.3.8 r14。版控目錄以 `mainBaseline` 記錄核准基線，`currentVersion` 記錄最新未撤回的固定標籤，`workingCandidate` 記錄開發中的候選。使用者實際安裝的版本另以 Firefox 的建置識別核對。
 
 ## 4. 日常開發與驗收（2026-11-17 更新）
 
@@ -80,7 +80,7 @@
 
 0.3.1 的 r2–r5 是歷史上重用同一版本號的修訂；獨立記錄各 SHA 與驗收限制，不把它們都覆蓋為同一 tag。這段記錄只說明當時交付；現行未定版候選依第 1 節以 revision 區分，已選定的 tag 仍保持固定。
 
-main 的本次更新限定版本／Git 規範和索引；目前可測試的完整產品來源從 release/v0.3 或最新交付 tag 取得。GitHub Actions 的官方行為與 token 權限參考：[事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)、[GITHUB_TOKEN](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)。
+早期的 main 更新僅包含規範和索引。現在請依版本目錄中的分支與來源 SHA 取得指定版本。GitHub Actions 的官方行為與 token 權限參考：[事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)、[GITHUB_TOKEN](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)。
 
 ## 2026-10-10 使用者授權回退
 

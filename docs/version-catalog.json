@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "policy": "version-policy.md",
   "backfilledAt": "2026-10-07",
-  "currentVersion": "0.3.6",
+  "currentVersion": "0.3.9",
   "maintenanceBranch": "release/v0.3",
-  "tagSemantics": "annotated immutable original delivery commit; historical annotation created now",
+  "tagSemantics": "Annotated tags identify fixed delivery or development snapshots. Withdrawn historical tags may exist only in the local archive.",
   "versions": [
     {
       "version": "0.1.0",
@@ -163,6 +163,45 @@
       "acceptance": [
         "docs/release-v0.3.6.md",
         "docs/auto-index-new-prompts.md"
+      ]
+    },
+    {
+      "version": "0.3.7",
+      "revision": "2026-11-18-v037-r9",
+      "tag": "v0.3.7",
+      "tagObject": "3421fced20ab457254851dd1142d1ecbe98f4c50",
+      "deliveryCommit": "caad4735ef7b1f270f897bd019840110b0e872b5",
+      "runtimeCommit": "caad4735ef7b1f270f897bd019840110b0e872b5",
+      "status": "development-snapshot",
+      "liveStatus": "See per-revision notes in prompt-group-navigation.md",
+      "acceptance": [
+        "docs/prompt-group-navigation.md"
+      ]
+    },
+    {
+      "version": "0.3.8",
+      "revision": "2026-12-02-v038-r14",
+      "tag": "v0.3.8",
+      "tagObject": "b2098553621d80b324757af7a19f3e661cb2b9f5",
+      "deliveryCommit": "eabb581154300edeffb63bf3b3761e0e33ba7ccd",
+      "runtimeCommit": "eabb581154300edeffb63bf3b3761e0e33ba7ccd",
+      "status": "development-snapshot",
+      "liveStatus": "See per-revision notes in prompt-group-navigation.md",
+      "acceptance": [
+        "docs/prompt-group-navigation.md"
+      ]
+    },
+    {
+      "version": "0.3.9",
+      "revision": "2026-12-03-v039-r4",
+      "tag": "v0.3.9",
+      "tagObject": "c539fd9b6c5cfa1e021d7e5dc15d9786578f279d",
+      "deliveryCommit": "5042cbe82d8047447a561710e761f58dd176ef80",
+      "runtimeCommit": "5042cbe82d8047447a561710e761f58dd176ef80",
+      "status": "development-snapshot",
+      "liveStatus": "See per-revision notes in prompt-group-navigation.md",
+      "acceptance": [
+        "docs/prompt-group-navigation.md"
       ]
     }
   ],
@@ -346,6 +385,10 @@
     "0.3.6": {
       "date": "2026-11-17",
       "selection": "Current user-approved r4. Previously removed implementation remains withdrawn."
+    },
+    "0.3.7": {
+      "date": "2026-12-03",
+      "selection": "The r9 development snapshot is distinct from the retired tag recorded in versionCorrection."
     }
   },
   "mainBaseline": {
@@ -355,5 +398,42 @@
     "runtimeCommit": "86bc2554cc1e8ac149da755391eeb8fe90714f34",
     "approvedAt": "2026-12-07",
     "report": "prompt-group-navigation.md"
+  },
+  "preparedBuild": {
+    "version": "0.3.11",
+    "revision": "2026-12-20-v0311-r1",
+    "branch": "feat/in-page-navigation",
+    "runtimeCommit": "ce2a2b3d3110758e210a27935a6d99e01da33519",
+    "status": "amo-package-prepared",
+    "addonSha256": "baeacc9d88311ecc8f3fe5b1dd5f3b9af6e86098dade055c92a6c6dcab762d13",
+    "sourceSha256": "2edd205f87306edf9de9667ccbe644342ad2b7d45e513b30e2916aa33e3fde64"
+  },
+  "workingCandidate": {
+    "version": "0.3.12",
+    "revision": "2026-12-27-v0312-r2",
+    "branch": "fix/background-navigation",
+    "status": "test-candidate",
+    "runtimeCommit": "712bf60f455b1cf40d1c2326be097ebd1a65cd90",
+    "baseCommit": "ce2a2b3d3110758e210a27935a6d99e01da33519",
+    "liveStatus": "PENDING",
+    "report": "navigation-0.3.12-r2.md",
+    "revisions": [
+      {
+        "revision": "2026-12-27-v0312-r1",
+        "runtimeCommit": "610b6ec53334dce3b0e8ce74f8c7af2c8114aee1",
+        "package": "chatgpt-toc-v0.3.12-r1.zip",
+        "sha256": "d9cf8954fe646cc3f00698cc3eeaaef50a1a1679583dd9704ffad7f4b2492ea8",
+        "liveStatus": "MEASURED: 132 prompts, slow paging on both jumps to older prompts",
+        "report": "navigation-0.3.12.md"
+      },
+      {
+        "revision": "2026-12-27-v0312-r2",
+        "runtimeCommit": "712bf60f455b1cf40d1c2326be097ebd1a65cd90",
+        "package": "chatgpt-toc-v0.3.12-r2.zip",
+        "sha256": "e110283c1d49d11f85da205a05704cecad76141ece7fe2cb3e015b93406d62e3",
+        "liveStatus": "PENDING",
+        "report": "navigation-0.3.12-r2.md"
+      }
+    ]
   }
 }

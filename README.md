@@ -2,6 +2,8 @@
 
 這個 Firefox 擴充功能會在 ChatGPT 對話旁建立一份提問目錄。讀長對話時，可以搜尋自己問過的問題、跳到原文，再回到剛才的閱讀位置。
 
+[目前進度](docs/progress.md) · [版本與修訂紀錄](docs/versions.md) · [開發與版控規範](docs/version-policy.md)
+
 ## 安裝
 
 需要 Firefox 140 或更新版本，以及 Node.js 24 與 npm。下載或複製這個儲存庫後，在專案目錄執行以下命令。
